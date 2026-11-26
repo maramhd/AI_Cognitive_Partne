@@ -1,50 +1,78 @@
 # AI Cognitive Partner V2
 
-A NotebookLM-inspired academic AI assistant that answers questions exclusively from your uploaded sources.
+A local, source-grounded academic AI assistant. It answers only from teacher-approved course materials and includes citations (pages, slides, sheets, OCR, image analysis, and video timestamps).
 
-## Features
+## What is in this repository
 
-- **Multi-format support**: PDF, TXT, MD, DOCX, PPTX, XLSX, images (PNG/JPG/WEBP), video (MP4/MOV/AVI)
-- **Source-grounded answers**: Every answer is backed by citations from your documents
-- **Three-panel UI**: Sources (left), Chat (center), Studio (right)
-- **Local-first**: No paid API keys required. Uses local LLM (Ollama) and local embeddings (multilingual-e5-small)
-- **Persistent**: Conversations and sources persist across restarts
-- **Precise citations**: Page numbers, slide numbers, sheet names, timestamps
-- **Embedding compatibility guard**: RAG stops when the active query model does not match the model recorded for the selected course; it does not rebuild or re-embed the index automatically
-
-## Quick Start
-
-```cmd
-cd "H:\AI Cognitive Partner\ai-engineering-hub-main\ai-cognitive-partner-v2"
-.venv\Scripts\activate
-python -m streamlit run app.py
+```text
+app.py                 Streamlit entry point
+app_helpers.py         Citation rendering helpers
+demo_db_manager.py     Isolated demo data initializer
+src/                   Backend: RAG, embeddings, vector DB, processing, security
+ui/                    Streamlit pages and components
+tests/                 Regression and workflow tests
+scripts/               Setup/run helpers
+docs/                  Setup and architecture notes
+pyproject.toml         Project metadata and dependencies
+requirements.txt       Flat dependency list
+.env.example           Configuration template
 ```
 
-## Enable LLM (optional but recommended)
+Runtime folders (`data/`, `models/`, `bin/`, `.venv/`) are intentionally **not** part of GitHub. They stay on your machine.
 
-1. Install Ollama from https://ollama.com
-2. Run: `ollama pull qwen3:1.7b`
-3. Restart the application
+## Requirements
 
-## System Requirements
+- Python 3.11 or 3.12
+- Ollama
+- FFmpeg (video frames)
+- Tesseract OCR (image/PDF OCR)
 
-- Python 3.11+
-- 8 GB RAM (minimum)
-- Windows 10+
+Models used locally:
 
-## Storage
+```bash
+ollama pull qwen3:1.7b
+ollama pull moondream
+```
 
-All data is stored on H: drive under the project directory.
+Embedding model: `intfloat/multilingual-e5-small`. Set `E5_MODEL_DIR` in `.env`.
 
-## Dependencies
+## Windows
 
-See `pyproject.toml` for the full dependency list.
+```bat
+scripts\run_windows.bat
+```
 
-## Known Limitations
+## Linux / Ubuntu
 
-- OCR requires Tesseract OCR to be installed (not currently installed)
-- Video processing requires FFmpeg to be installed (not currently installed)
-- Video transcription uses faster-whisper (available)
-- Studio features (summary, flashcards, quiz) are planned but not yet implemented
-- LLM generation requires Ollama with a pulled model
-- Image visual analysis beyond OCR is not yet implemented
+```bash
+chmod +x scripts/*.sh
+scripts/run_linux.sh
+```
+
+Open <http://localhost:8501>.
+
+## Demo login
+
+```text
+demo_teacher   / TeacherDemo2026!
+demo_student1  / StudentDemo2026!
+demo_student2  / StudentDemo2026!
+```
+
+Initialize or reset the isolated demo environment:
+
+```bash
+python scripts/init_demo.py
+python scripts/reset_demo.py
+```
+
+## Configuration
+
+Copy `.env.example` to `.env` and adjust paths. All paths are relative to the project root by default. Do not commit `.env` or runtime data.
+
+## Notes
+
+- Student image upload remains available as an optional tool; teacher-approved sources stay authoritative.
+- Retrieval is scoped by course, enrollment, approval, and publication.
+- See `docs/SETUP.md` for general setup and GitHub publishing.
+- See `docs/UBUNTU_SETUP.md` for the detailed Arabic Ubuntu/Linux installation guide and the exact list of what to download.

@@ -1,31 +1,45 @@
 # Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-*.pyw
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Virtual and virtual environment
+# Virtual environments and secrets
 .env
-.venv
-venv
+.venv/
+venv/
+env/
 
-# IDE
-.vscode/
-.idea/
-
-# Windows
-*.exe
-*.obj
-*.exe
-*.dll
-*.cache
-*.log
-
-# Project specific
-temp/
+# Local runtime data — do not push to GitHub
+data/
+models/
+bin/
 cache/
 logs/
-backup_
-backup_project.bat
-run_assignment_test.txt
+temp/
+backups/
+qa/_runtime/
+sourses/
+src/data/
+
+# Generated database / vector artifacts
+*.db
+*.db-shm
+*.db-wal
+*.bin
+*.faiss
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Debug output
+*_REPORT.txt
+*_OUT.txt
+out.txt
+output.txt

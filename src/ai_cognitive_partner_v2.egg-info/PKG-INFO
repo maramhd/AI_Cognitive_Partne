@@ -1,0 +1,73 @@
+Metadata-Version: 2.4
+Name: ai-cognitive-partner-v2
+Version: 0.1.0
+Summary: NotebookLM-inspired academic AI assistant - fully local
+Requires-Python: <3.13,>=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: faiss-cpu>=1.7.4
+Requires-Dist: fastembed>=0.7.3
+Requires-Dist: numpy>=1.24.0
+Requires-Dist: openpyxl>=3.1.0
+Requires-Dist: python-docx>=1.1.0
+Requires-Dist: python-dotenv>=1.1.1
+Requires-Dist: python-pptx>=1.0.0
+Requires-Dist: pymupdf>=1.26.4
+Requires-Dist: pytesseract>=0.3.10
+Requires-Dist: streamlit>=1.28.0
+Requires-Dist: torch>=2.0.0
+Requires-Dist: transformers>=4.40.0
+Requires-Dist: accelerate>=0.26.0
+Requires-Dist: faster-whisper>=1.0.0
+Requires-Dist: pillow>=10.0.0
+Provides-Extra: dev
+Requires-Dist: pytest>=7.0.0; extra == "dev"
+
+# AI Cognitive Partner V2
+
+A NotebookLM-inspired academic AI assistant that answers questions exclusively from your uploaded sources.
+
+## Features
+
+- **Multi-format support**: PDF, TXT, MD, DOCX, PPTX, XLSX, images (PNG/JPG/WEBP), video (MP4/MOV/AVI)
+- **Source-grounded answers**: Every answer is backed by citations from your documents
+- **Three-panel UI**: Sources (left), Chat (center), Studio (right)
+- **Local-first**: No paid API keys required. Uses local LLM (Ollama) and local embeddings (multilingual-e5-small)
+- **Persistent**: Conversations and sources persist across restarts
+- **Precise citations**: Page numbers, slide numbers, sheet names, timestamps
+
+## Quick Start
+
+```cmd
+cd "H:\AI Cognitive Partner\ai-engineering-hub-main\ai-cognitive-partner-v2"
+.venv\Scripts\activate
+python -m streamlit run app.py
+```
+
+## Enable LLM (optional but recommended)
+
+1. Install Ollama from https://ollama.com
+2. Run: `ollama pull qwen3:1.7b`
+3. Restart the application
+
+## System Requirements
+
+- Python 3.11+
+- 8 GB RAM (minimum)
+- Windows 10+
+
+## Storage
+
+All data is stored on H: drive under the project directory.
+
+## Dependencies
+
+See `pyproject.toml` for the full dependency list.
+
+## Known Limitations
+
+- OCR requires Tesseract OCR to be installed (not currently installed)
+- Video processing requires FFmpeg to be installed (not currently installed)
+- Video transcription uses faster-whisper (available)
+- Studio features (summary, flashcards, quiz) are planned but not yet implemented
+- LLM generation requires Ollama with a pulled model
+- Image visual analysis beyond OCR is not yet implemented

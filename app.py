@@ -7,26 +7,53 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# Use the project-local Ollama model directory by default.
+import os
+if not os.getenv("OLLAMA_MODELS"):
+    _ollama_models_dir = str(Path(__file__).parent / "models" / "ollama")
+    os.environ["OLLAMA_MODELS"] = _ollama_models_dir
 
-# Set cache directories to H: drive
-os.environ.setdefault("HF_HOME", "H:/AI Cognitive Partner/ai-engineering-hub-main/shared-cache/huggingface")
-os.environ.setdefault("TORCH_HOME", "H:/AI Cognitive Partner/ai-engineering-hub-main/shared-cache/torch")
-os.environ.setdefault("TRANSFORMERS_CACHE", "H:/AI Cognitive Partner/ai-engineering-hub-main/shared-cache/transformers")
-os.environ.setdefault("FASTEMBED_CACHE", "H:/AI Cognitive Partner/ai-engineering-hub-main/shared-cache/fastembed")
+# Centralized configuration and logging
+from src.core.config import (
+    data_dir,
+    models_dir,
+    cache_dir,
+    temp_dir,
+    logs_dir,
+    backups_dir,
+    validate as validate_config,
+    summary as config_summary,
+)
+from src.core.logging import configure_logging, get_logger
 
-# Project paths
+# Safety: ensure new tables exist on production/demo DB without modifying data
+from src.security.incident_service import ensure_incident_tables
+from src.courses.course_ai_prompt_service import ensure_course_ai_prompt_tables
+from src.courses.knowledge_version_service import ensure_knowledge_version_tables
+from src.courses.audio_recording_service import ensure_audio_tables
+
+configure_logging()
+logger = get_logger(__name__)
+
+# Validate configuration (non-fatal: logs a warning if invalid)
+try:
+    validate_config()
+except Exception as exc:  # pragma: no cover - config issues are surfaced in UI
+    logger.warning("Configuration validation warning: %s", exc)
+
+# Project paths (from centralized config, backward-compatible names retained)
 PROJECT_ROOT = Path(__file__).parent
-DATA_DIR = Path(os.getenv("ACP_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
-MODELS_DIR = PROJECT_ROOT / "models"
-CACHE_DIR = PROJECT_ROOT / "cache"
-TEMP_DIR = PROJECT_ROOT / "temp"
-LOGS_DIR = PROJECT_ROOT / "logs"
-BACKUPS_DIR = PROJECT_ROOT / "backups"
+DATA_DIR = data_dir()
+MODELS_DIR = models_dir()
+CACHE_DIR = cache_dir()
+TEMP_DIR = temp_dir()
+LOGS_DIR = logs_dir()
+BACKUPS_DIR = backups_dir()
 
 for d in [DATA_DIR, MODELS_DIR, CACHE_DIR, TEMP_DIR, LOGS_DIR, BACKUPS_DIR]:
     d.mkdir(parents=True, exist_ok=True)
+
+logger.info("Configuration loaded: %s", config_summary())
 
 st.set_page_config(
     page_title="AI Cognitive Partner V2",
@@ -68,6 +95,158 @@ def get_active_data_dir() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Core table initialization (safe: CREATE IF NOT EXISTS only, no data changes)
+# ---------------------------------------------------------------------------
+
+def _ensure_core_tables(db_path: str) -> None:
+    """Create all core application tables if they do not already exist.
+
+    This is idempotent and never modifies existing data. It ensures that
+    tables referenced by application code (assignments, submissions,
+    conversations, course_materials, etc.) exist in both demo and
+    production databases.
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS course_materials (
+                doc_id TEXT PRIMARY KEY,
+                course_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                file_size INTEGER,
+                source_type TEXT,
+                total_pages INTEGER DEFAULT 0,
+                uploaded_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'processing',
+                governance_status TEXT NOT NULL DEFAULT 'pending_review',
+                publication_status TEXT NOT NULL DEFAULT 'draft',
+                topic TEXT,
+                description TEXT,
+                metadata TEXT,
+                chunk_count INTEGER DEFAULT 0,
+                FOREIGN KEY (course_id) REFERENCES courses(course_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS assignments (
+                assignment_id TEXT PRIMARY KEY,
+                course_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                requirements TEXT,
+                deadline TEXT,
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (course_id) REFERENCES courses(course_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS assignment_attachments (
+                attachment_id TEXT PRIMARY KEY,
+                assignment_id TEXT NOT NULL,
+                doc_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                attached_at TEXT NOT NULL,
+                FOREIGN KEY (assignment_id) REFERENCES assignments(assignment_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS student_submissions (
+                submission_id TEXT PRIMARY KEY,
+                assignment_id TEXT NOT NULL,
+                student_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                file_size INTEGER,
+                submitted_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'draft',
+                metadata TEXT,
+                FOREIGN KEY (assignment_id) REFERENCES assignments(assignment_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS submission_files (
+                file_id TEXT PRIMARY KEY,
+                submission_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                stored_path TEXT NOT NULL,
+                uploaded_at TEXT NOT NULL,
+                FOREIGN KEY (submission_id) REFERENCES student_submissions(submission_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS instructor_final_grades (
+                grade_id TEXT PRIMARY KEY,
+                submission_id TEXT NOT NULL,
+                instructor_id TEXT NOT NULL,
+                final_score INTEGER,
+                final_letter_grade TEXT,
+                written_feedback TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                reviewed_at TEXT,
+                FOREIGN KEY (submission_id) REFERENCES student_submissions(submission_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS assessment_rubrics (
+                rubric_id TEXT PRIMARY KEY,
+                assignment_id TEXT NOT NULL,
+                criterion TEXT NOT NULL,
+                max_score INTEGER NOT NULL,
+                description TEXT,
+                FOREIGN KEY (assignment_id) REFERENCES assignments(assignment_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_preliminary_assessments (
+                assessment_id TEXT PRIMARY KEY,
+                submission_id TEXT NOT NULL,
+                ai_summary TEXT,
+                ai_strengths TEXT,
+                ai_weaknesses TEXT,
+                ai_requirements_comparison TEXT,
+                ai_improvements TEXT,
+                ai_rubric_observations TEXT,
+                ai_preliminary_score INTEGER,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (submission_id) REFERENCES student_submissions(submission_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS conversations (
+                conversation_id TEXT PRIMARY KEY,
+                student_id TEXT NOT NULL,
+                course_id TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                selected_source_ids TEXT,
+                FOREIGN KEY (course_id) REFERENCES courses(course_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                sources_used TEXT,
+                metadata TEXT,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_course_materials_course ON course_materials(course_id);
+            CREATE INDEX IF NOT EXISTS idx_course_materials_governance ON course_materials(governance_status);
+            CREATE INDEX IF NOT EXISTS idx_course_materials_publication ON course_materials(publication_status);
+            CREATE INDEX IF NOT EXISTS idx_assignments_course ON assignments(course_id);
+            CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON student_submissions(assignment_id);
+            CREATE INDEX IF NOT EXISTS idx_submissions_student ON student_submissions(student_id);
+            CREATE INDEX IF NOT EXISTS idx_conversations_student ON conversations(student_id);
+            CREATE INDEX IF NOT EXISTS idx_conversations_course ON conversations(course_id);
+            CREATE INDEX IF NOT EXISTS idx_messages_conversation ON conversation_messages(conversation_id);
+        """)
+        conn.commit()
+        logger.info("Core tables ensured at %s", db_path)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # Session state
 # ---------------------------------------------------------------------------
 def init_session_state():
@@ -99,6 +278,8 @@ def init_session_state():
 def initialize_pipeline():
     if st.session_state.pipeline_initialized:
         return True
+    if st.session_state.get("pipeline_error"):
+        return False
     try:
         with st.spinner("Initializing AI Cognitive Partner V2..."):
             from src.document_processing.unified_processor import UnifiedDocumentProcessor
@@ -109,9 +290,6 @@ def initialize_pipeline():
             from src.generation.rag import RAGGenerator
             from src.memory.memory_layer import NotebookMemoryLayer
 
-            doc_processor = UnifiedDocumentProcessor()
-            embedding_generator = EmbeddingGenerator()
-
             # Use demo paths if in demo mode, otherwise production paths
             index_path = get_active_faiss_path()
             meta_db_path = get_active_db_path()
@@ -120,12 +298,30 @@ def initialize_pipeline():
             vector_db = FAISSVectorStore(
                 index_path=index_path,
                 meta_db_path=meta_db_path,
-                embedding_dim=embedding_generator.get_embedding_dimension(),
+                embedding_dim=384,
             )
 
             # Ensure a default course exists for backward compatibility
             if not st.session_state.get("acp_demo_mode", False):
                 vector_db.ensure_course("legacy-default", title="Legacy Default Course")
+
+            # Safety: ensure incident, AI-prompt, knowledge-version, and audio
+            # recording tables exist (no data modification - CREATE IF NOT EXISTS only).
+            try:
+                ensure_incident_tables(meta_db_path)
+                ensure_course_ai_prompt_tables(meta_db_path)
+                ensure_knowledge_version_tables(meta_db_path)
+                ensure_audio_tables(meta_db_path)
+                _ensure_core_tables(meta_db_path)
+            except Exception as _tbl_err:
+                logger.warning("Safety table creation skipped: %s", _tbl_err)
+
+            doc_processor = UnifiedDocumentProcessor()
+            embedding_generator = EmbeddingGenerator()
+            if embedding_generator.get_embedding_dimension() != vector_db.embedding_dim:
+                raise RuntimeError(
+                    "The active embedding dimension does not match the FAISS index."
+                )
 
             course_material_service = CourseMaterialService(
                 vector_store=vector_db,
@@ -142,7 +338,7 @@ def initialize_pipeline():
             )
 
             # Get authenticated user id for memory layer
-            auth_user = st.session_state.get("acp_auth_user") or {}
+            auth_user = st.session_state.get("auth_user") or {}
             user_id = auth_user.get("id", "v2_user")
 
             memory = NotebookMemoryLayer(
@@ -167,6 +363,7 @@ def initialize_pipeline():
             st.session_state.pipeline_initialized = True
             return True
     except Exception as e:
+        st.session_state.pipeline_error = str(e)
         st.error(f"Failed to initialize: {str(e)}")
         logger.error(f"Init error: {e}", exc_info=True)
         return False
@@ -190,7 +387,7 @@ def process_uploaded_files(uploaded_files):
     with st.spinner(f"Processing {len(uploaded_files)} file(s)..."):
         for uploaded_file in uploaded_files:
             try:
-                result = service.import_pdf(
+                result = service.import_document(
                     uploaded_file.name,
                     uploaded_file.getvalue(),
                     course_id,
@@ -283,7 +480,13 @@ def _render_page(page: str) -> None:
         "admin_system": admin_system.render,
     }
     renderer = registry.get(page, welcome.render)
-    if page in {"course_management", "my_learning"}:
+    if page == "ai_workspace":
+        ai_workspace.render(
+            pipeline=st.session_state.get("pipeline"),
+            process_files_fn=process_uploaded_files,
+            remove_source_fn=remove_source,
+        )
+    elif page in {"course_management", "my_learning", "admin_courses", "admin_system"}:
         renderer(pipeline=st.session_state.get("pipeline"))
     else:
         renderer()
@@ -294,37 +497,37 @@ def main():
     init_session_state()
 
     # UI session state (role, page, user)
-    from ui.navigation import init_ui_state, is_authenticated, current_page, is_demo_mode
+    from ui.navigation import (
+        init_ui_state,
+        is_authenticated,
+        current_page,
+        current_role,
+        page_allowed,
+        ROLE_LANDING_PAGE,
+        navigate,
+    )
     init_ui_state()
 
     # Route
+    from ui.layout import layout_shell
+
     if not is_authenticated():
         from ui.pages.welcome import render as welcome_render
-        welcome_render()
+        layout_shell(None, welcome_render)
         return
 
+    role = current_role()
     page = current_page()
+    if not page_allowed(role, page):
+        page = ROLE_LANDING_PAGE.get(role, "welcome")
+        navigate(page)
 
     # Lazy-initialize the backend pipeline only when entering pages that need it.
-    if page in {"ai_workspace", "course_management", "my_learning"}:
-        if not initialize_pipeline():
-            st.stop()
+    if page in {"ai_workspace", "course_management", "my_learning", "admin_courses"}:
+        initialize_pipeline()
 
     # Role shell (topbar + sidebar + content)
-    from ui.layout import layout_shell
-    from ui.navigation import current_role
-
-    if page == "ai_workspace":
-        from ui.pages.ai_workspace import render as workspace_render
-        workspace_render(
-            pipeline=st.session_state.get("pipeline"),
-            process_files_fn=process_uploaded_files,
-            remove_source_fn=remove_source,
-        )
-        return
-
-    layout_shell(current_role(), lambda: _render_page(page))
-
+    layout_shell(role, lambda: _render_page(page))
 
 if __name__ == "__main__":
     main()
