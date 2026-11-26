@@ -284,8 +284,43 @@ class FAISSVectorStore:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_source_status_course ON source_status(course_id)")
 
+    def _index_model_sidecar(self) -> Optional[str]:
+        """Read the embedding model recorded alongside a rebuilt FAISS index.
+
+        A safe reindex writes this sidecar after the index file is promoted. It
+        takes precedence over legacy chunk metadata, which may still name the
+        old model because the reindex script never modifies database rows.
+        """
+        candidates = [
+            Path(str(self.index_path) + ".meta.json"),
+            Path(str(self.index_path) + ".metadata.json"),
+            self.index_path.with_suffix(".meta.json"),
+        ]
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                payload = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not read index metadata %s: %s", candidate, exc)
+                continue
+            if isinstance(payload, dict):
+                model = payload.get("embedding_model") or payload.get("model")
+                if isinstance(model, str) and model.strip():
+                    return model.strip()
+        return None
+
     def get_embedding_models(self, course_id: Optional[str] = None) -> List[Optional[str]]:
-        """Return embedding model identifiers used by stored chunks, optionally course-scoped."""
+        """Return embedding model identifiers used by stored chunks/index.
+
+        If a rebuilt index has a model sidecar, that model describes the actual
+        vectors on disk and is returned for every course scope. Otherwise the
+        legacy per-chunk metadata is used.
+        """
+        sidecar_model = self._index_model_sidecar()
+        if sidecar_model:
+            return [sidecar_model]
+
         conn = self._get_db()
         if course_id is None:
             rows = conn.execute(

@@ -80,8 +80,8 @@ Copy `.env.example` to `.env` and adjust paths. All paths are relative to the pr
 - Studio outputs (Study Guide, Key Concepts, Flashcards, Practice Quiz, FAQs, Summary) are generated from approved sources.
 - If the FAISS index was built with an incompatible embedding model, rebuild one course safely:
   ```bash
-  python scripts/reindex_course.py --db-path data/local_memory.db --index-path data/faiss_index.bin --course-id COURSE_ID --dry-run
-  python scripts/reindex_course.py --db-path data/local_memory.db --index-path data/faiss_index.bin --course-id COURSE_ID --backup-dir data/faiss_index_backups --yes
+  python scripts/reindex_course.py --db-path data/local_memory.db --index-path data/faiss_index.bin --all-courses --dry-run
+  python scripts/reindex_course.py --db-path data/local_memory.db --index-path data/faiss_index.bin --all-courses --backup-dir data/faiss_index_backups --yes
   ```
 - See `docs/SETUP.md` for general setup and GitHub publishing.
 - See `docs/UBUNTU_SETUP.md` for the detailed Arabic Ubuntu/Linux installation guide and the exact list of what to download.

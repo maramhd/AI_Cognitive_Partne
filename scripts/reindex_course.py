@@ -45,7 +45,6 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.core import config
 from src.document_processing.doc_processor import DocumentChunk
-from src.embeddings.embedding_generator import EmbeddingGenerator
 from src.vector_database.faiss_vector_db import FAISSVectorStore
 
 logger = logging.getLogger("reindex_course")
@@ -63,13 +62,19 @@ UNKNOWN_MODEL = "<unknown>"
 def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Rebuild a FAISS index from stored chunks for one course using the "
-            "active embedding model. Metadata DB rows are never modified."
+            "Rebuild a FAISS index from stored chunks using the active embedding "
+            "model. Use --course-id for one course or --all-courses for a full "
+            "index. Metadata DB rows are never modified."
         )
     )
     parser.add_argument("--db-path", required=True, help="Path to the SQLite metadata database (read only).")
     parser.add_argument("--index-path", required=True, help="Path of the FAISS index file to replace.")
-    parser.add_argument("--course-id", required=True, help="Only chunks for this course are indexed.")
+    parser.add_argument("--course-id", help="Only chunks for this course are indexed.")
+    parser.add_argument(
+        "--all-courses",
+        action="store_true",
+        help="Index approved chunks from every course (recommended for a shared index).",
+    )
     parser.add_argument(
         "--backup-dir",
         default=None,
@@ -132,9 +137,12 @@ def _metadata_course_id(raw: Any) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def _load_eligible_chunks(
-    conn: sqlite3.Connection, course_id: str
+    conn: sqlite3.Connection, course_id: Optional[str]
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """Return approved and published chunks for the course, plus skip counts."""
+    """Return approved/published chunks for one course or all courses.
+
+    ``course_id=None`` means all courses. The metadata DB is only read.
+    """
     chunk_columns = _columns(conn, "chunks")
     required = {"chunk_id", "doc_id", "content", "source_file", "source_type", "row_id"}
     missing = required - chunk_columns
@@ -167,8 +175,13 @@ def _load_eligible_chunks(
         select_parts.append("cm.publication_status AS cm_publication_status")
 
     scoped = "course_id" in chunk_columns
-    where_clause = "c.course_id = ?" if scoped else "1 = 1"
-    params: Tuple[Any, ...] = (course_id,) if scoped else ()
+    if course_id is not None and scoped:
+        where_clause = "c.course_id = ?"
+        params: Tuple[Any, ...] = (course_id,)
+    else:
+        # All courses, or a legacy table without a course_id column.
+        where_clause = "1 = 1"
+        params = ()
 
     query = (
         "SELECT " + ", ".join(select_parts) + " FROM chunks c "
@@ -190,7 +203,11 @@ def _load_eligible_chunks(
 
     for row in rows:
         row_data = dict(row)
-        if not scoped and _metadata_course_id(row_data.get("metadata")) != course_id:
+        if (
+            course_id is not None
+            and not scoped
+            and _metadata_course_id(row_data.get("metadata")) != course_id
+        ):
             stats["skipped_wrong_course"] += 1
             continue
         stats["course_chunks"] += 1
@@ -255,7 +272,7 @@ def _read_sidecar_models(index_path: Path) -> Tuple[Set[str], bool]:
 
 
 def _stored_models(
-    conn: sqlite3.Connection, course_id: str, index_path: Path
+    conn: sqlite3.Connection, course_id: Optional[str], index_path: Path
 ) -> Tuple[Set[str], bool]:
     """Collect stored model names from the metadata DB and FAISS sidecars."""
     names: Set[str] = set()
@@ -264,19 +281,25 @@ def _stored_models(
 
     if "embedding_model" in chunk_columns:
         if "course_id" in chunk_columns:
-            rows = conn.execute(
-                "SELECT DISTINCT embedding_model FROM chunks WHERE course_id = ?",
-                (course_id,),
-            ).fetchall()
+            if course_id is None:
+                rows = conn.execute(
+                    "SELECT DISTINCT embedding_model FROM chunks"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT embedding_model FROM chunks WHERE course_id = ?",
+                    (course_id,),
+                ).fetchall()
             readable = True
         elif "metadata" in chunk_columns:
             rows = conn.execute(
                 "SELECT embedding_model, metadata FROM chunks"
             ).fetchall()
-            rows = [
-                row for row in rows
-                if _metadata_course_id(row["metadata"]) == course_id
-            ]
+            if course_id is not None:
+                rows = [
+                    row for row in rows
+                    if _metadata_course_id(row["metadata"]) == course_id
+                ]
             readable = True
         else:
             rows = []
@@ -340,7 +363,7 @@ def _to_document_chunks(rows: List[Dict[str, Any]]) -> Tuple[List[DocumentChunk]
 
 def _build_index(
     rows: List[Dict[str, Any]],
-    generator: EmbeddingGenerator,
+    generator: Any,
     dimension: int,
     temp_index_path: Path,
     scratch_db_path: Path,
@@ -409,6 +432,12 @@ def _backup_index(target: Path, backup_dir: Path) -> Optional[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_args(argv)
+    if args.all_courses and args.course_id:
+        raise ValueError("Use either --course-id or --all-courses, not both.")
+    if not args.all_courses and not args.course_id:
+        raise ValueError("Provide --course-id or --all-courses.")
+    course_id: Optional[str] = None if args.all_courses else args.course_id
+
     db_path = Path(args.db_path).resolve()
     target = Path(args.index_path).resolve()
     backup_dir = (
@@ -421,7 +450,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "status": "started",
         "db_path": str(db_path),
         "index_path": str(target),
-        "course_id": args.course_id,
+        "course_id": course_id or "<all-courses>",
         "backup_dir": str(backup_dir),
         "dry_run": bool(args.dry_run),
         "confirmed": bool(args.yes),
@@ -433,13 +462,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         conn = _readonly_connection(db_path)
         try:
-            rows, stats = _load_eligible_chunks(conn, args.course_id)
-            stored_names, metadata_readable = _stored_models(conn, args.course_id, target)
+            rows, stats = _load_eligible_chunks(conn, course_id)
+            stored_names, metadata_readable = _stored_models(conn, course_id, target)
         finally:
             conn.close()
 
-        # A dry run does not load local model weights; it reports the configured model.
-        generator = None if args.dry_run else EmbeddingGenerator()
+        # A dry run does not load local model weights or .env; it reports the
+        # configured model. A real rebuild loads .env exactly like app.py does
+        # before importing the embedding module, so E5_MODEL_DIR is honored.
+        generator = None
+        if not args.dry_run:
+            from dotenv import load_dotenv
+
+            load_dotenv(PROJECT_ROOT / ".env", override=False)
+            from src.embeddings.embedding_generator import EmbeddingGenerator
+
+            generator = EmbeddingGenerator()
         active_model = generator.get_model_name() if generator else config.embedding_model()
         dimension = (
             generator.get_embedding_dimension() if generator else config.embedding_dimension()
@@ -487,10 +525,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(summary, indent=2, ensure_ascii=False))
             return 0
 
-        print(
-            f"Rebuilding index for course {args.course_id} from {len(rows)} eligible "
-            f"chunks with {active_model}; other courses will not be present in this index file."
-        )
+        scope = "all courses" if course_id is None else f"course {course_id}"
+        if course_id is None:
+            print(
+                f"Rebuilding index for {scope} from {len(rows)} eligible chunks "
+                f"with {active_model}."
+            )
+        else:
+            print(
+                f"Rebuilding index for {scope} from {len(rows)} eligible chunks "
+                f"with {active_model}; other courses will not be present in this index file."
+            )
 
         temp_index_path: Optional[Path] = None
         with tempfile.TemporaryDirectory(prefix="faiss-reindex-") as scratch_dir:
@@ -509,6 +554,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 backup = _backup_index(target, backup_dir)
                 os.replace(str(temp_index_path), str(target))
+
+                # Record the model that produced the new vectors. This sidecar
+                # lets the compatibility guard recognize the rebuilt index
+                # without rewriting legacy chunk metadata in the database.
+                sidecar = Path(str(target) + ".meta.json")
+                sidecar_tmp = sidecar.with_suffix(".tmp")
+                sidecar_tmp.write_text(
+                    json.dumps(
+                        {
+                            "embedding_model": active_model,
+                            "rebuilt_at": datetime.now().isoformat(),
+                            "course_scope": course_id or "all-courses",
+                            "vector_count": vector_count,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(str(sidecar_tmp), str(sidecar))
             finally:
                 if temp_index_path.exists():
                     try:
@@ -520,6 +585,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "status": "reindexed",
             "vectors_written": vector_count,
             "backup": backup,
+            "model_sidecar": str(Path(str(target) + ".meta.json")) if vector_count else None,
         })
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
