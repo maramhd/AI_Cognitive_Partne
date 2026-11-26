@@ -651,8 +651,7 @@ def _render_image_explainer(
             pass
     if not llm.is_vision_available():
         notice(
-            "No vision model is installed. Run `ollama pull moondream` "
-            "(models are stored on the H: drive).",
+            "No vision model is installed. Run `ollama pull moondream`.",
             variant="warning",
         )
         return
@@ -661,11 +660,9 @@ def _render_image_explainer(
     question = image_question.strip()
     prompt = question or (
         "Describe this image in detail. What does it show? List visible text, "
-        "charts, diagrams and their meaning. Answer in Arabic if the question "
-        "is in Arabic, otherwise in English."
+        "charts, diagrams and their meaning. Respond entirely in English."
     )
-    if any("\u0600" <= ch <= "\u06ff" for ch in question):
-        prompt += " Answer in Arabic."
+    prompt += " Respond entirely in English, even if the image or question contains other languages."
 
     temporary_path = None
     try:
