@@ -27,11 +27,18 @@ from ui.components import (
     subheading,
     table,
     divider,
+    toast,
 )
 from ui.navigation import (
     is_demo_mode,
     require_role,
     current_auth_user,
+)
+from src.analytics.activity_service import get_activity_summary, list_course_activity
+from src.analytics.assessment_service import (
+    get_learning_gain,
+    list_learning_gains,
+    record_score,
 )
 
 
@@ -223,6 +230,111 @@ def render() -> None:
                 metric_card("Graded", str(summary["graded"]), "Submissions with final grades", variant="success")
             with detail_cols[2]:
                 metric_card("Average Score", str(summary["avg_score"] or "-"), "Across graded submissions", variant="info")
+
+            # Learning activity (real events recorded by student screens).
+            st.markdown('<div style="height:0.75rem;"></div>', unsafe_allow_html=True)
+            subheading("Learning Activity")
+            activity = get_activity_summary(db_path, selected_student_id, selected_course_id)
+            activity_cols = st.columns(3)
+            with activity_cols[0]:
+                metric_card("Activity Events", str(activity["total_events"]), "Recorded learning actions", variant="primary")
+            with activity_cols[1]:
+                metric_card("Sources Used", str(activity["unique_sources"]), "Distinct materials opened or selected", variant="secondary")
+            with activity_cols[2]:
+                metric_card("Chat Queries", str(activity["by_type"].get("chat_query", 0)), "Questions asked to the AI partner", variant="info")
+            if activity["recent_events"]:
+                table(
+                    ["When", "Event", "Details"],
+                    [
+                        [
+                            str(event.get("recorded_at") or "")[:16],
+                            str(event.get("activity_type") or "").replace("_", " ").title(),
+                            str(event.get("activity_data") or "")[:80],
+                        ]
+                        for event in activity["recent_events"][:10]
+                    ],
+                )
+            else:
+                caption("No activity events recorded for this student yet.")
+
+            # Pre-test / post-test and learning gain.
+            st.markdown('<div style="height:0.75rem;"></div>', unsafe_allow_html=True)
+            subheading("Pre-test / Post-test")
+            gain = get_learning_gain(db_path, selected_student_id, selected_course_id)
+            score_cols = st.columns(2)
+            with score_cols[0]:
+                pre_value = st.number_input(
+                    "Pre-test score",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=float(gain["pre_score"] or 0.0),
+                    key=f"analytics_pre_{selected_course_id}_{selected_student_id}",
+                )
+            with score_cols[1]:
+                post_value = st.number_input(
+                    "Post-test score",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=float(gain["post_score"] or 0.0),
+                    key=f"analytics_post_{selected_course_id}_{selected_student_id}",
+                )
+            if button(
+                "Save assessment scores",
+                key=f"analytics_save_scores_{selected_course_id}_{selected_student_id}",
+                variant="secondary",
+            ):
+                try:
+                    record_score(db_path, selected_student_id, selected_course_id, "pre", pre_value)
+                    record_score(db_path, selected_student_id, selected_course_id, "post", post_value)
+                    toast("Assessment scores saved.")
+                    st.rerun()
+                except Exception as error:
+                    notice(f"Could not save scores: {error}", variant="critical")
+            if gain["gain"] is not None:
+                caption(
+                    f"Learning gain: {gain['gain']:+.1f} points "
+                    f"({gain['gain_percent']:+.1f}% of pre-test)"
+                    if gain["gain_percent"] is not None
+                    else f"Learning gain: {gain['gain']:+.1f} points"
+                )
+            else:
+                caption("Enter both pre-test and post-test scores to calculate learning gain.")
+
+            st.markdown('<div style="height:0.75rem;"></div>', unsafe_allow_html=True)
+            subheading("Course Learning Gains")
+            course_gains = list_learning_gains(db_path, selected_course_id)
+            table(
+                ["Student", "Pre", "Post", "Gain", "Gain %"],
+                [
+                    [
+                        item.get("display_name") or item.get("username") or item["student_id"],
+                        "-" if item["pre_score"] is None else f"{item['pre_score']:.1f}",
+                        "-" if item["post_score"] is None else f"{item['post_score']:.1f}",
+                        "-" if item["gain"] is None else f"{item['gain']:+.1f}",
+                        "-" if item["gain_percent"] is None else f"{item['gain_percent']:+.1f}%",
+                    ]
+                    for item in course_gains
+                ],
+            )
+
+            st.markdown('<div style="height:0.75rem;"></div>', unsafe_allow_html=True)
+            subheading("Recent Course Activity")
+            course_events = list_course_activity(db_path, selected_course_id, limit=20)
+            if course_events:
+                table(
+                    ["When", "Student", "Event", "Details"],
+                    [
+                        [
+                            str(event.get("recorded_at") or "")[:16],
+                            event.get("student_id", ""),
+                            str(event.get("activity_type") or "").replace("_", " ").title(),
+                            str(event.get("activity_data") or "")[:60],
+                        ]
+                        for event in course_events
+                    ],
+                )
+            else:
+                caption("No course activity recorded yet.")
     else:
         notice("No students enrolled in this course.", variant="info")
 

@@ -40,8 +40,13 @@ from src.courses.course_ai_prompt_service import (
     set_course_ai_prompt,
 )
 from src.courses.knowledge_version_service import (
+    archive_knowledge_version,
+    diff_knowledge_versions,
     ensure_knowledge_version_tables,
+    list_knowledge_versions,
     record_knowledge_version,
+    restore_knowledge_version,
+    rollback_course_knowledge,
 )
 
 
@@ -256,6 +261,167 @@ def _render_teacher_chatbot(
         st.session_state.pop("teacher_chat_pending_instruction", None)
 
 
+def _version_label(version: dict) -> str:
+    """Short label for a knowledge version selector."""
+    status = version.get("status") or "active"
+    return (
+        f"v{version.get('version_number')} - {version.get('change_type')} - "
+        f"{status} - {str(version.get('description', ''))[:60]}"
+    )
+
+
+def _render_knowledge_version_panel(db_path: str, teacher_id: str, courses: list) -> None:
+    """Show safe archive/restore/diff/rollback actions for course knowledge versions."""
+    if not courses:
+        return
+
+    with st.expander("Knowledge version history", expanded=False):
+        course_ids = [course["course_id"] for course in courses]
+        titles = {course["course_id"]: course["title"] for course in courses}
+        course_id = st.selectbox(
+            "Course for version history",
+            options=course_ids,
+            format_func=lambda cid: titles.get(cid, cid),
+            key="kv_history_course",
+        )
+        try:
+            versions = list_knowledge_versions(
+                db_path, course_id, limit=100, include_archived=True
+            )
+        except Exception as error:
+            notice(f"Could not load knowledge versions: {error}", variant="warning")
+            return
+
+        if not versions:
+            st.info("No knowledge versions have been recorded for this course yet.")
+            return
+
+        rows = [
+            [
+                f"v{item.get('version_number')}",
+                item.get("change_type") or "addition",
+                item.get("status") or "active",
+                item.get("description") or "",
+                str(item.get("added_at") or "")[:16],
+            ]
+            for item in versions
+        ]
+        table(
+            ["Version", "Change", "Status", "Description", "Recorded"],
+            rows,
+        )
+
+        active_versions = [
+            item for item in versions if (item.get("status") or "active") != "archived"
+        ]
+        archived_versions = [
+            item for item in versions if (item.get("status") or "active") == "archived"
+        ]
+
+        action_cols = st.columns(3)
+        with action_cols[0]:
+            if active_versions:
+                archive_id = st.selectbox(
+                    "Archive version",
+                    options=[item["version_id"] for item in active_versions],
+                    format_func=lambda vid: _version_label(
+                        next(item for item in active_versions if item["version_id"] == vid)
+                    ),
+                    key="kv_archive_select",
+                )
+                if button("Archive", key="kv_archive_btn", variant="secondary", full_width=True):
+                    try:
+                        archive_knowledge_version(
+                            db_path, archive_id, course_id,
+                            actor_id=teacher_id, reason="Teacher archive action",
+                        )
+                        toast("Knowledge version archived.")
+                        st.rerun()
+                    except Exception as error:
+                        notice(f"Archive failed: {error}", variant="critical")
+            else:
+                st.caption("No active versions to archive.")
+
+        with action_cols[1]:
+            if archived_versions:
+                restore_id = st.selectbox(
+                    "Restore version",
+                    options=[item["version_id"] for item in archived_versions],
+                    format_func=lambda vid: _version_label(
+                        next(item for item in archived_versions if item["version_id"] == vid)
+                    ),
+                    key="kv_restore_select",
+                )
+                if button("Restore", key="kv_restore_btn", variant="secondary", full_width=True):
+                    try:
+                        restore_knowledge_version(
+                            db_path, restore_id, course_id,
+                            actor_id=teacher_id, reason="Teacher restore action",
+                        )
+                        toast("Knowledge version restored.")
+                        st.rerun()
+                    except Exception as error:
+                        notice(f"Restore failed: {error}", variant="critical")
+            else:
+                st.caption("No archived versions to restore.")
+
+        with action_cols[2]:
+            rollback_id = st.selectbox(
+                "Rollback target",
+                options=[item["version_id"] for item in versions],
+                format_func=lambda vid: _version_label(
+                    next(item for item in versions if item["version_id"] == vid)
+                ),
+                key="kv_rollback_select",
+            )
+            if button("Record rollback", key="kv_rollback_btn", variant="secondary", full_width=True):
+                try:
+                    rollback_course_knowledge(
+                        db_path, course_id, rollback_id,
+                        actor_id=teacher_id, reason="Teacher rollback action",
+                    )
+                    toast("Rollback marker recorded. Review materials separately.")
+                    st.rerun()
+                except Exception as error:
+                    notice(f"Rollback failed: {error}", variant="critical")
+
+        st.markdown('<div style="height:0.75rem;"></div>', unsafe_allow_html=True)
+        st.markdown("**Compare versions**")
+        diff_cols = st.columns(2)
+        with diff_cols[0]:
+            from_id = st.selectbox(
+                "From version",
+                options=[item["version_id"] for item in versions],
+                format_func=lambda vid: _version_label(
+                    next(item for item in versions if item["version_id"] == vid)
+                ),
+                key="kv_diff_from",
+            )
+        with diff_cols[1]:
+            to_id = st.selectbox(
+                "To version",
+                options=[item["version_id"] for item in versions],
+                format_func=lambda vid: _version_label(
+                    next(item for item in versions if item["version_id"] == vid)
+                ),
+                key="kv_diff_to",
+            )
+        if button("Show diff", key="kv_diff_btn", variant="secondary", full_width=False):
+            try:
+                diff = diff_knowledge_versions(db_path, course_id, from_id, to_id)
+                caption(
+                    f"{diff['direction']} change(s): {diff['change_count']} | "
+                    f"documents: {', '.join(diff['doc_ids']) or 'none'}"
+                )
+                for change in diff["changes"]:
+                    st.markdown(
+                        f"- v{change.get('version_number')} "
+                        f"{change.get('change_type')}: {change.get('description')}"
+                    )
+            except Exception as error:
+                notice(f"Diff failed: {error}", variant="critical")
+
+
 def render() -> None:
     """Render the teacher dashboard with real database metrics."""
     if not require_role(["teacher"]):
@@ -359,6 +525,11 @@ def render() -> None:
                 st.markdown('<hr style="border:none;border-top:1px solid var(--acp-border-light);margin:0.5rem 0;">', unsafe_allow_html=True)
     else:
         notice("You have not created any courses yet. Go to Course Management to create one.", variant="info")
+
+    st.markdown('<div style="height:2rem;"></div>', unsafe_allow_html=True)
+
+    # Knowledge lifecycle: archive/restore/diff/rollback with incident logging.
+    _render_knowledge_version_panel(db_path, teacher_id, courses)
 
     st.markdown('<div style="height:2rem;"></div>', unsafe_allow_html=True)
 

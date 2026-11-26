@@ -16,6 +16,7 @@ never touched - submissions are stored in a dedicated, isolated directory.
 
 import streamlit as st
 from pathlib import Path
+from typing import Optional
 
 from ui.components import (
     badge,
@@ -40,6 +41,7 @@ from ui.navigation import (
 )
 from src.assignments.assignment_service import AssignmentService
 from src.security.security import validate_upload
+from src.analytics.activity_service import record_activity
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +68,17 @@ def _get_service() -> AssignmentService:
             _get_db_path(), _get_data_dir()
         )
     return st.session_state["student_submission_service"]
+
+
+def _record_activity(student_id: str, course_id: str, activity_type: str,
+                     activity_data: Optional[dict] = None) -> None:
+    """Record assignment activity best-effort; never block submission."""
+    if not student_id or not course_id:
+        return
+    try:
+        record_activity(_get_db_path(), student_id, course_id, activity_type, activity_data)
+    except Exception:
+        pass
 
 
 def _query(db_path: str, sql: str, params=()) -> list:
@@ -197,6 +210,10 @@ def render() -> None:
                     cols = st.columns(3)
                     with cols[0]:
                         if button("View Details", key=f"ss_view_{aid}", variant="secondary", full_width=True):
+                            _record_activity(
+                                student_id, course["course_id"], "assignment_view",
+                                {"assignment_id": aid},
+                            )
                             st.session_state["ss_view_assignment"] = aid
                             st.rerun()
                     with cols[1]:
@@ -393,6 +410,13 @@ def _render_submission_form(
                     student_id=student_id,
                     filename=file_name,
                     content=file_bytes,
+                )
+                _record_activity(
+                    student_id, assignment.get("course_id", ""), "submission",
+                    {
+                        "assignment_id": assignment["assignment_id"],
+                        "filename": file_name,
+                    },
                 )
                 st.success("Your assignment was submitted successfully.")
                 st.session_state["ss_view_assignment"] = None

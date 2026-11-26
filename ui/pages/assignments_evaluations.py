@@ -35,6 +35,7 @@ from ui.navigation import (
 )
 from src.security.admin_service import AdminService
 from src.assignments.assignment_service import AssignmentService
+from src.assignments.ai_feedback_service import AiFeedbackService
 
 
 def _get_db_path() -> str:
@@ -574,8 +575,44 @@ def render() -> None:
                 type="primary",
                 use_container_width=True,
             ):
-                # This would integrate with the RAG pipeline
-                st.info("AI assessment generation will use the RAG pipeline to compare the submission against assignment requirements and course materials.")
+                pipeline = st.session_state.get("pipeline")
+                if not pipeline or not pipeline.get("rag_generator"):
+                    notice(
+                        "The RAG pipeline is not ready. Initialize the application "
+                        "backend before generating an AI assessment.",
+                        variant="warning",
+                    )
+                else:
+                    try:
+                        feedback_service = AiFeedbackService(
+                            assignment_service=service,
+                            rag_generator=pipeline["rag_generator"],
+                            db_path=pipeline.get("db_path", _get_db_path()),
+                        )
+                        with st.spinner("Reviewing against course materials..."):
+                            result = feedback_service.generate_and_store(
+                                submission_id=selected_sub_id,
+                                assignment_id=selected_asg_id,
+                                course_id=selected_course_id,
+                                student_id=submission.get("student_id"),
+                            )
+                        notice(
+                            "Preliminary AI assessment saved. It is advisory only; "
+                            "the instructor remains responsible for the final grade.",
+                            variant="success",
+                        )
+                        if result.suggested_paths:
+                            st.markdown("**Suggested paths**")
+                            for path in result.suggested_paths:
+                                st.markdown(f"- {path}")
+                        if result.sources_used:
+                            st.caption(
+                                f"Grounded in {len(result.sources_used)} approved "
+                                "course source(s)."
+                            )
+                        st.rerun()
+                    except Exception as error:
+                        notice(f"AI assessment failed: {error}", variant="critical")
 
         st.markdown('<div style="height:1.5rem;"></div>', unsafe_allow_html=True)
 

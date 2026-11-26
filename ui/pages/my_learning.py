@@ -34,6 +34,7 @@ from ui.navigation import (
     is_demo_mode,
     require_role,
 )
+from src.analytics.activity_service import record_activity
 
 
 def _get_db_path() -> str:
@@ -42,6 +43,39 @@ def _get_db_path() -> str:
         return str(DEMO_DB_PATH)
     from pathlib import Path
     return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+
+
+def _record_activity(student_id: str, course_id: str, activity_type: str,
+                     activity_data: Optional[Dict[str, Any]] = None) -> None:
+    """Append a learning event without letting analytics break the page."""
+    if not student_id or not course_id:
+        return
+    try:
+        record_activity(
+            _get_db_path(), student_id, course_id, activity_type, activity_data
+        )
+    except Exception:
+        # Activity logging is best-effort and never blocks learning.
+        pass
+
+
+def _on_download_clicked(db_path: str, student_id: str, course_id: str,
+                         doc_id: str, filename: str) -> None:
+    """Streamlit download-button callback that records a real download event."""
+    try:
+        record_activity(
+            db_path, student_id, course_id, "material_download",
+            {"doc_id": doc_id, "filename": filename},
+        )
+    except Exception:
+        pass
+
+
+def _material_topic(material: Dict[str, Any]) -> str:
+    metadata = material.get("metadata", {}) or {}
+    return str(
+        metadata.get("topic") or material.get("topic") or "General"
+    )
 
 
 def _format_size(size: int) -> str:
@@ -76,6 +110,95 @@ def _media_type_badge(source_type: str) -> str:
     if source_type == "audio":
         return "attention", "Audio"
     return "outline", "Document"
+
+
+def _render_material_search(pipeline: Optional[Dict[str, Any]], service,
+                            student_id: str, course_id: str) -> None:
+    """Search and topic-navigate approved materials in one course."""
+    search_key = f"ml_search_{course_id}"
+    st.text_input(
+        "Search this course by title, topic, or meaning",
+        key=search_key,
+        placeholder="e.g. value proposition, market segmentation, business model canvas",
+    )
+
+    materials = service.list_student_materials(student_id, course_id)
+    topics = sorted({_material_topic(item) for item in materials if _material_topic(item) != "General"})
+    if topics:
+        st.caption("Topic shortcuts: " + " | ".join(topics[:12]))
+        topic_cols = st.columns(min(4, len(topics[:8])))
+        for index, topic in enumerate(topics[:8]):
+            with topic_cols[index % len(topic_cols)]:
+                if button(topic, key=f"ml_topic_{course_id}_{index}", variant="secondary", full_width=True):
+                    st.session_state[search_key] = topic
+                    st.rerun()
+
+    query = str(st.session_state.get(search_key, "") or "").strip()
+    if len(query) < 3:
+        return
+
+    needle = query.lower()
+    matches: Dict[str, str] = {}
+    for material in materials:
+        haystack = " ".join(
+            str(value or "")
+            for value in (
+                material.get("filename"),
+                material.get("description"),
+                material.get("topic"),
+                _material_topic(material),
+                (material.get("metadata") or {}).get("description"),
+            )
+        ).lower()
+        if needle in haystack:
+            matches[str(material.get("doc_id"))] = "text match"
+
+    # Semantic retrieval uses the same course/approval/publication filters as
+    # the AI assistant. Compatibility is checked first so an old index cannot
+    # silently return unrelated results.
+    if pipeline:
+        try:
+            embedding_generator = pipeline.get("embedding_generator")
+            vector_db = pipeline.get("vector_db")
+            active_model = embedding_generator.get_model_name()
+            stored_models = vector_db.get_embedding_models(course_id=course_id)
+            incompatible = {
+                model or "<unknown>" for model in stored_models if model != active_model
+            }
+            if incompatible:
+                st.caption(
+                    "Semantic search is paused until this course index is rebuilt "
+                    "with the active embedding model."
+                )
+            else:
+                query_vector = embedding_generator.generate_query_embedding(query)
+                semantic = vector_db.search(
+                    query_vector=query_vector,
+                    limit=10,
+                    course_id=course_id,
+                    governance_statuses=["approved"],
+                    approved_only=True,
+                )
+                for result in semantic:
+                    doc_id = str(result.get("doc_id") or "")
+                    if doc_id:
+                        matches.setdefault(doc_id, "semantic match")
+        except Exception as error:
+            st.caption(f"Semantic search unavailable: {error}")
+
+    st.markdown("**Search results**")
+    if not matches:
+        st.info("No approved materials matched this query.")
+        return
+    by_id = {str(item.get("doc_id")): item for item in materials}
+    for doc_id, reason in matches.items():
+        material = by_id.get(doc_id)
+        if not material:
+            continue
+        st.markdown(
+            f"- **{material.get('filename', 'Untitled')}** "
+            f"({reason}; topic: {_material_topic(material)})"
+        )
 
 
 def _render_materials(service, student_id: str, course_id: str,
@@ -133,10 +256,15 @@ def _render_materials(service, student_id: str, course_id: str,
             cols = st.columns([3, 1, 1, 1])
             with cols[0]:
                 if button("Open", key=open_key, variant="secondary", full_width=True):
+                    _record_activity(
+                        student_id, course_id, "material_open",
+                        {"doc_id": doc_id, "filename": filename},
+                    )
                     st.session_state["preview_doc_id"] = doc_id
                     st.session_state["preview_course_id"] = course_id
                     st.session_state["preview_course_title"] = course_title
                     st.session_state["preview_filename"] = filename
+                    st.session_state["preview_doc_filename"] = filename
                     st.rerun()
             with cols[1]:
                 try:
@@ -148,6 +276,8 @@ def _render_materials(service, student_id: str, course_id: str,
                         key=download_key,
                         help=f"Download {filename}",
                         use_container_width=True,
+                        on_click=_on_download_clicked,
+                        args=(_get_db_path(), student_id, course_id, doc_id, filename),
                     )
                 except Exception as error:
                     st.button(
@@ -255,6 +385,7 @@ def render(pipeline: Optional[Dict[str, Any]] = None) -> None:
         with st.expander(course_title, expanded=st.session_state[expanded_key]):
             # Update the expansion state when the user toggles.
             st.session_state[expanded_key] = True
+            _render_material_search(pipeline, service, student_id, course_id)
             materials = service.list_student_materials(student_id, course_id)
             if not materials:
                 st.info("No approved and published materials in this course yet.")
@@ -346,6 +477,8 @@ def _render_preview(pipeline: Optional[Dict[str, Any]]) -> None:
             file_name=filename,
             key="preview_download",
             type="primary",
+            on_click=_on_download_clicked,
+            args=(_get_db_path(), student_id, course_id or "", doc_id, filename),
         )
     except Exception as error:
         st.error(f"Could not prepare the file for download: {error}")
@@ -385,6 +518,21 @@ def _render_preview(pipeline: Optional[Dict[str, Any]]) -> None:
             st.video(file_bytes, key="preview_video_player")
         except Exception as error:
             st.error(f"Could not play video: {error}")
+        watched_minutes = st.number_input(
+            "Minutes watched (self-reported)",
+            min_value=0, max_value=600, value=0, step=1,
+            key=f"video_minutes_{doc_id}",
+        )
+        if button("Save watch time", key=f"video_watch_save_{doc_id}", variant="secondary"):
+            _record_activity(
+                student_id, course_id or "", "video_watch_seconds",
+                {
+                    "doc_id": doc_id,
+                    "filename": filename,
+                    "watch_seconds": int(watched_minutes) * 60,
+                },
+            )
+            caption("Watch time saved.")
     else:
         # Non-PDF: explicit download only, clear explanation.
         st.info(

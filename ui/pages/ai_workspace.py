@@ -53,6 +53,7 @@ from ui.navigation import (
 )
 from src.security.user_manager import has_course_access
 from src.conversations.conversation_service import ConversationService
+from src.analytics.activity_service import record_activity
 from src.courses.audio_recording_service import (
     ensure_audio_tables,
     store_audio_recording,
@@ -73,6 +74,8 @@ def _init_workspace_state() -> None:
         st.session_state["ws_active_conversation_id"] = None
     if "ws_course_intro_shown" not in st.session_state:
         st.session_state["ws_course_intro_shown"] = set()
+    if "ws_logged_sources" not in st.session_state:
+        st.session_state["ws_logged_sources"] = set()
 
 
 def _get_db_path() -> str:
@@ -86,6 +89,17 @@ def _get_db_path() -> str:
 def _get_conversation_service(db_path: str) -> ConversationService:
     """Return a ConversationService for the given database path."""
     return ConversationService(db_path)
+
+
+def _record_workspace_activity(db_path: str, student_id: str, course_id: str,
+                               activity_type: str, activity_data: Optional[dict] = None) -> None:
+    """Record workspace activity best-effort; analytics never blocks the chat."""
+    if not student_id or not course_id or not db_path:
+        return
+    try:
+        record_activity(db_path, student_id, course_id, activity_type, activity_data)
+    except Exception:
+        pass
 
 
 def _load_conversations(
@@ -338,6 +352,17 @@ def render_sources_panel(pipeline, process_files_fn=None, remove_source_fn=None)
                 )
                 if checked:
                     st.session_state.setdefault("selected_sources", set()).add(source["name"])
+                    log_key = f"{selected_course}:{source['name']}"
+                    logged = st.session_state.setdefault("ws_logged_sources", set())
+                    if role == "student" and log_key not in logged:
+                        _record_workspace_activity(
+                            db_path, student_id, selected_course, "source_selected",
+                            {
+                                "doc_id": source.get("doc_id"),
+                                "source_name": source["name"],
+                            },
+                        )
+                        logged.add(log_key)
                 else:
                     st.session_state.get("selected_sources", set()).discard(source["name"])
             with col_info:
@@ -910,6 +935,16 @@ def render_chat_panel(pipeline) -> None:
                     {"citations": citations},
                 )
 
+                if role == "student":
+                    _record_workspace_activity(
+                        db_path, student_id, course_id, "chat_query",
+                        {
+                            "query_length": len(query.strip()),
+                            "source_count": len(enabled),
+                            "sources": enabled,
+                        },
+                    )
+
                 st.rerun()
             except Exception as e:
                 st.error(f"Error: {e}")
@@ -917,8 +952,36 @@ def render_chat_panel(pipeline) -> None:
                 logging.getLogger(__name__).error(f"Chat error: {e}", exc_info=True)
 
 
+STUDIO_PROMPTS = {
+    "Study Guide": (
+        "Create a concise study guide with learning objectives, key takeaways, "
+        "and a milestone review."
+    ),
+    "Key Concepts": (
+        "Create a glossary of the key concepts and formulas found in the sources, "
+        "with a one-sentence explanation for each."
+    ),
+    "Flashcards": (
+        "Create 10 recall flashcards as Question / Answer pairs. Do not add facts "
+        "that are not in the sources."
+    ),
+    "Practice Quiz": (
+        "Create a 10-question practice quiz with answers and citations, based only "
+        "on the approved course sources."
+    ),
+    "Cohort FAQs": (
+        "List common learner questions answered by the sources, with concise "
+        "cited answers."
+    ),
+    "Learning Summary": (
+        "Create an executive synthesis of the course materials: main themes, "
+        "practical implications, and open questions."
+    ),
+}
+
+
 def render_studio_panel(pipeline) -> None:
-    """Studio panel: learning outputs and tools."""
+    """Generate real study outputs from the selected course sources."""
     if not st.session_state.get("sources"):
         st.markdown(
             "<div style='padding:3rem 1rem;text-align:center;color:var(--acp-text-secondary);'>"
@@ -928,34 +991,82 @@ def render_studio_panel(pipeline) -> None:
         )
         return
 
+    output = st.session_state.get("studio_output")
+    if output:
+        with card():
+            st.markdown(
+                f"<div style='font-weight:600;font-size:0.875rem;color:var(--acp-text);'>"
+                f"{html.escape(output.get('title', 'Studio output'))}</div>",
+                unsafe_allow_html=True,
+            )
+            st.markdown(output.get("content", ""))
+            sources = output.get("sources_used") or []
+            if sources:
+                st.caption(f"Grounded in {len(sources)} approved source(s).")
+            if button("Clear output", key="ws_studio_clear", variant="secondary", full_width=True):
+                st.session_state.pop("studio_output", None)
+                st.rerun()
+        st.markdown('<div style="height:1rem;"></div>', unsafe_allow_html=True)
+
     st.markdown("<div style='font-size:0.8125rem;color:var(--acp-text-secondary);margin-bottom:0.75rem;'>Generate study materials from your sources:</div>", unsafe_allow_html=True)
     features = [
-        ("Study Guide", "Lecture takeaways & milestone review", False),
-        ("Key Concepts", "Glossary with syllabus formulas", False),
-        ("Flashcards", "Recall cards on BMC quadrants", False),
-        ("Practice Quiz", "10-question rubric check", False),
-        ("Cohort FAQs", "Peer questions resolved by rubric", False),
-        ("Learning Summary", "Midterm executive synthesis", False),
+        ("Study Guide", "Lecture takeaways & milestone review", "Generate"),
+        ("Key Concepts", "Glossary with syllabus formulas", "View"),
+        ("Flashcards", "Recall cards on BMC quadrants", "Practice"),
+        ("Practice Quiz", "10-question rubric check", "Start"),
+        ("Cohort FAQs", "Peer questions resolved by rubric", "Browse"),
+        ("Learning Summary", "Midterm executive synthesis", "Generate"),
     ]
-    for title, desc, available in features:
+    for title, desc, action in features:
         with card():
             st.markdown(
                 f"<div style='font-weight:600;font-size:0.875rem;color:var(--acp-text);margin-bottom:0.25rem;'>{title}</div>"
                 f"<div style='font-size:0.75rem;color:var(--acp-text-secondary);margin-bottom:0.5rem;'>{desc}</div>",
                 unsafe_allow_html=True,
             )
-            if available:
-                button(f"Generate", key=f"ws_gen_{title}", variant="primary", full_width=True)
-            else:
-                action = {
-                    "Study Guide": "Generate",
-                    "Key Concepts": "View",
-                    "Flashcards": "Practice",
-                    "Practice Quiz": "Start",
-                    "Cohort FAQs": "Browse",
-                    "Learning Summary": "Generate",
-                }.get(title, "Generate")
-                button(action, key=f"ws_gen_{title}", variant="secondary", full_width=True)
+            if button(action, key=f"ws_gen_{title}", variant="primary", full_width=True):
+                rag = pipeline.get("rag_generator") if pipeline else None
+                if not rag:
+                    notice("The RAG pipeline is not ready.", variant="warning")
+                    continue
+                auth_user = current_auth_user()
+                role = current_role()
+                student_id = auth_user.get("id", "") if role == "student" else ""
+                course_id = st.session_state.get("selected_course")
+                enabled = list(st.session_state.get("selected_sources", set()))
+                query = (
+                    f"{STUDIO_PROMPTS[title]} Respond entirely in English. Use only "
+                    "the retrieved course sources and cite each factual claim with "
+                    "[1], [2], etc. If the sources are insufficient, say so clearly."
+                )
+                try:
+                    with st.spinner(f"Generating {title}..."):
+                        result = rag.generate_response(
+                            query,
+                            enabled_sources=enabled or None,
+                            course_id=course_id,
+                            student_id=student_id or None,
+                            lesson_id=st.session_state.get("ws_selected_lesson"),
+                            db_path=pipeline.get("db_path", ""),
+                            max_tokens=384,
+                        )
+                    st.session_state["studio_output"] = {
+                        "title": title,
+                        "content": result.response,
+                        "sources_used": result.sources_used,
+                    }
+                    if role == "student" and student_id and course_id:
+                        activity_type = (
+                            "quiz_attempt" if title == "Practice Quiz" else "chat_query"
+                        )
+                        _record_workspace_activity(
+                            pipeline.get("db_path", ""), student_id, course_id,
+                            activity_type,
+                            {"studio_tool": title, "source_count": len(enabled)},
+                        )
+                    st.rerun()
+                except Exception as error:
+                    notice(f"{title} generation failed: {error}", variant="critical")
 
 
 def _render_audio_recorder_panel(pipeline) -> None:

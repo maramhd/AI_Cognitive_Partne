@@ -72,7 +72,16 @@ Copy `.env.example` to `.env` and adjust paths. All paths are relative to the pr
 
 ## Notes
 
+- Generated answers are English-only by design; source content may be multilingual.
 - Student image upload remains available as an optional tool; teacher-approved sources stay authoritative.
 - Retrieval is scoped by course, enrollment, approval, and publication.
+- AI preliminary assessments are advisory; the instructor owns the final grade.
+- Student learning activity, pre/post scores, and learning gain are recorded locally per course.
+- Studio outputs (Study Guide, Key Concepts, Flashcards, Practice Quiz, FAQs, Summary) are generated from approved sources.
+- If the FAISS index was built with an incompatible embedding model, rebuild one course safely:
+  ```bash
+  python scripts/reindex_course.py --db-path data/local_memory.db --index-path data/faiss_index.bin --course-id COURSE_ID --dry-run
+  python scripts/reindex_course.py --db-path data/local_memory.db --index-path data/faiss_index.bin --course-id COURSE_ID --backup-dir data/faiss_index_backups --yes
+  ```
 - See `docs/SETUP.md` for general setup and GitHub publishing.
 - See `docs/UBUNTU_SETUP.md` for the detailed Arabic Ubuntu/Linux installation guide and the exact list of what to download.

@@ -858,6 +858,16 @@ class FAISSVectorStore:
 
             results = []
             conn = self._get_db()
+            # Older/standalone databases may not have the publication table.
+            # Detect it once so search remains safe instead of raising.
+            table_names = {
+                str(table_row["name"])
+                for table_row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            has_documents = "documents" in table_names
+            has_course_materials = "course_materials" in table_names
             for score, row_id in zip(scores[0], row_ids[0]):
                 if row_id == -1:
                     continue
@@ -907,13 +917,22 @@ class FAISSVectorStore:
                 # Publication is a separate gate from governance approval.
                 # A draft/unpublished source must never be retrieved even if
                 # its enabled flag was set by mistake.
-                pub_row = conn.execute(
-                    """SELECT d.metadata, cm.publication_status
-                       FROM documents d
-                       LEFT JOIN course_materials cm ON cm.doc_id = d.doc_id
-                       WHERE d.doc_id = ?""",
-                    (row["doc_id"],),
-                ).fetchone()
+                pub_row = None
+                if has_documents:
+                    if has_course_materials:
+                        pub_row = conn.execute(
+                            """SELECT d.metadata, cm.publication_status
+                               FROM documents d
+                               LEFT JOIN course_materials cm ON cm.doc_id = d.doc_id
+                               WHERE d.doc_id = ?""",
+                            (row["doc_id"],),
+                        ).fetchone()
+                    else:
+                        pub_row = conn.execute(
+                            """SELECT metadata, NULL AS publication_status
+                               FROM documents WHERE doc_id = ?""",
+                            (row["doc_id"],),
+                        ).fetchone()
                 if pub_row:
                     try:
                         doc_meta = json.loads(pub_row["metadata"] or "{}")

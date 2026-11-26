@@ -31,6 +31,8 @@ from src.security.incident_service import ensure_incident_tables
 from src.courses.course_ai_prompt_service import ensure_course_ai_prompt_tables
 from src.courses.knowledge_version_service import ensure_knowledge_version_tables
 from src.courses.audio_recording_service import ensure_audio_tables
+from src.analytics.activity_service import ensure_activity_tables
+from src.analytics.assessment_service import ensure_assessment_tables
 
 configure_logging()
 logger = get_logger(__name__)
@@ -312,6 +314,8 @@ def initialize_pipeline():
                 ensure_course_ai_prompt_tables(meta_db_path)
                 ensure_knowledge_version_tables(meta_db_path)
                 ensure_audio_tables(meta_db_path)
+                ensure_activity_tables(meta_db_path)
+                ensure_assessment_tables(meta_db_path)
                 _ensure_core_tables(meta_db_path)
             except Exception as _tbl_err:
                 logger.warning("Safety table creation skipped: %s", _tbl_err)
