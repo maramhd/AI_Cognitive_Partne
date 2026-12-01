@@ -29,7 +29,24 @@ Runtime folders (`data/`, `models/`, `bin/`, `.venv/`) are intentionally **not**
 
 Models used locally:
 
-```bash
+- `qwen3:1.7b` — text generation and RAG answers
+- `moondream` — optional image/video-frame understanding
+
+**All Ollama downloads stay inside this repository** under `models/ollama`.
+On Windows, `scripts\start_ollama_windows.bat` and `scripts\run_windows.bat`
+set `OLLAMA_MODELS` to that folder automatically. Do not run a bare
+`ollama pull` before setting the same variable, or Ollama will download to
+`C:\Users\<name>\.ollama` instead.
+
+If a model is missing, start the service first, then pull from a second
+terminal with the same project path:
+
+```bat
+scripts\start_ollama_windows.bat
+```
+
+```bat
+set OLLAMA_MODELS=%CD%\models\ollama
 ollama pull qwen3:1.7b
 ollama pull moondream
 ```

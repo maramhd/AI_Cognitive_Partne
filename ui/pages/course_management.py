@@ -27,7 +27,9 @@ from ui.components import (
     toast,
 )
 from ui.navigation import current_auth_user, current_role, require_role
+from ui.concept_map_panel import render_concept_map_panel
 from src.courses.course_service import CourseService
+from src.security.security import VIDEO_EXTENSIONS
 from src.courses.course_ai_prompt_service import (
     ensure_course_ai_prompt_tables,
     set_course_ai_prompt,
@@ -194,7 +196,7 @@ def _render_materials(service, course_id: str) -> None:
             {
                 ".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md", ".csv",
                 ".png", ".jpg", ".jpeg", ".webp",
-                ".mp4", ".mov", ".avi", ".mkv",
+                ".mp4", ".m4v", ".mov", ".avi", ".mkv",
                 ".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm",
             }
         )
@@ -202,7 +204,7 @@ def _render_materials(service, course_id: str) -> None:
     uploads = st.file_uploader(
         "Select course materials",
         type=["pdf", "docx", "pptx", "xlsx", "txt", "md", "csv", "png", "jpg", "jpeg", "webp",
-              "mp4", "mov", "avi", "mkv", "mp3", "wav", "m4a", "ogg", "aac", "webm"],
+              "mp4", "m4v", "mov", "avi", "mkv", "mp3", "wav", "m4a", "ogg", "aac", "webm"],
         accept_multiple_files=True,
         key=f"course_upload_{course_id}",
     )
@@ -275,8 +277,12 @@ def _render_materials(service, course_id: str) -> None:
         approval = document.get("governance_status", "unknown").replace("_", " ").title()
         publication = "Published" if document.get("enabled") else "Unpublished"
         source_type = document.get("source_type", "document")
+        is_video = (
+            str(source_type).lower() == "video"
+            or f".{str(source_type).lower().lstrip('.')}" in VIDEO_EXTENSIONS
+        )
         variant, label = (
-            ("secondary", "Video") if source_type == "video"
+            ("secondary", "Video") if is_video
             else ("attention", "Audio") if source_type == "audio"
             else ("outline", "Document")
         )
@@ -306,8 +312,34 @@ def _render_materials(service, course_id: str) -> None:
             if metadata.get("processing_error"):
                 st.error(metadata["processing_error"])
 
+            document_chunks = service.vector_store.get_chunks_for_document(
+                document["doc_id"]
+            )
+            needs_video_transcription = is_video and any(
+                (chunk.get("metadata") or {}).get("evidence_origin") == "metadata_only"
+                for chunk in document_chunks
+            )
+            if needs_video_transcription and st.button(
+                "Retry video transcription",
+                key=f"retry_video_{document['doc_id']}",
+            ):
+                try:
+                    result = service.reprocess_video(
+                        document["doc_id"], course_id
+                    )
+                    if result["status"] == "ready":
+                        toast(
+                            "Video reprocessed. Review and approve the extracted transcript.",
+                            variant="success",
+                        )
+                    else:
+                        st.warning(result.get("message", "Video was not reprocessed."))
+                    st.rerun()
+                except Exception as error:
+                    st.error(f"Video transcription retry failed: {error}")
+
             with st.expander("Review extracted content"):
-                chunks = service.vector_store.get_chunks_for_document(document["doc_id"])
+                chunks = document_chunks
                 if chunks:
                     for chunk in chunks[:5]:
                         location = (
@@ -373,8 +405,10 @@ def _render_ai_guidance(
     caption(
         "Define custom instructions for the AI assistant used by students in "
         "this course. The guidance is prepended to the assistant's system "
-        "prompt and applies to all student conversations in this course. "
-        "These instructions directly influence how the AI responds."
+        "prompt and applies to all student conversations in this course, and "
+        "it is also applied when the system builds preliminary student "
+        "diagnostic reports. These instructions directly influence how the AI "
+        "responds; they are stored as configuration, not as model training."
     )
 
     # Ensure tables exist (safe: CREATE IF NOT EXISTS only)
@@ -534,8 +568,8 @@ def render(pipeline: Optional[Dict[str, Any]] = None) -> None:
 
     db_path = str(vector_store.meta_db_path)
 
-    materials_tab, students_tab, ai_tab = st.tabs(
-        ["Sources & Materials", "Students", "AI Guidance"]
+    materials_tab, students_tab, ai_tab, concept_tab = st.tabs(
+        ["Sources & Materials", "Students", "AI Guidance", "Concept Map"]
     )
     with materials_tab:
         _render_materials(service, selected_course)
@@ -543,4 +577,11 @@ def render(pipeline: Optional[Dict[str, Any]] = None) -> None:
         _render_enrollment(course_service, selected_course)
     with ai_tab:
         _render_ai_guidance(course_service, selected_course, db_path)
+    with concept_tab:
+        heading("Course Concept Map", level=2)
+        caption(
+            "Define the concepts of this course (grouped by lecture) so the "
+            "diagnostic service can map student evidence to individual concepts."
+        )
+        render_concept_map_panel(selected_course, db_path)
     page_close()

@@ -14,7 +14,15 @@ scripts\run_windows.bat
 
 4. Open <http://localhost:8501>.
 
-If Ollama is not running, use `scripts\start_ollama_windows.bat`.
+If Ollama is not running, use `scripts\start_ollama_windows.bat`. It sets
+`OLLAMA_MODELS` to `models\ollama` inside this project, so no model is ever
+downloaded to the `C:` user profile. If you pull a model manually, set the
+same variable in that terminal first:
+
+```bat
+set OLLAMA_MODELS=%CD%\models\ollama
+ollama pull qwen3:1.7b
+```
 
 ## 2. Fresh Ubuntu laptop
 
@@ -24,12 +32,16 @@ sudo apt install -y git curl python3 python3-venv python3-pip \
   ffmpeg tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus tesseract-ocr-ara
 
 curl -fsSL https://ollama.com/install.sh | sh
+
+# Replace this with the absolute path of your cloned project.
+export OLLAMA_MODELS="/absolute/path/to/AI_Cognitive_Partne/models/ollama"
 ollama serve
 ```
 
-In another terminal:
+In another terminal, use the **same** `OLLAMA_MODELS` value:
 
 ```bash
+export OLLAMA_MODELS="/absolute/path/to/AI_Cognitive_Partne/models/ollama"
 ollama pull qwen3:1.7b
 ollama pull moondream
 
@@ -61,7 +73,25 @@ scripts/run_linux.sh
 
 Open <http://localhost:8501>.
 
-## 3. Publishing to GitHub
+## 3. Video transcription and timestamped citations
+
+Video audio is transcribed in five-minute segments to limit memory use. The
+default CPU configuration uses the multilingual `tiny` Whisper model with two
+CPU threads. If memory is still limited, set these values in `.env`, then use
+**Retry video transcription** on a previously imported video that contains
+metadata only:
+
+```text
+WHISPER_MODEL_SIZE=tiny
+WHISPER_CPU_THREADS=1
+```
+
+After processing, review the extracted transcript in Course Management before
+approving and publishing the video. Answers based on a transcript include the
+video time range in their source citation. The bundled or installed FFmpeg
+package must include both `ffmpeg` and `ffprobe`.
+
+## 4. Publishing to GitHub
 
 Only source files are tracked. Runtime data, models, virtual environments, databases, and FAISS indexes are ignored by `.gitignore`.
 
@@ -78,6 +108,6 @@ git push -u origin main
 
 Never force-add ignored binaries.
 
-## 4. Important compatibility rule
+## 5. Important compatibility rule
 
 A FAISS index must be queried with the same embedding model used to build it. If you clone on a new machine without the old index, start fresh and re-upload sources. Do not copy an old `faiss_index.bin` unless you also provide the matching E5 model via `E5_MODEL_DIR`.

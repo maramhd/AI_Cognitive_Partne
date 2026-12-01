@@ -37,6 +37,7 @@ ALLOWED_EXTENSIONS: Set[str] = {
     ".jpeg",
     ".webp",
     ".mp4",
+    ".m4v",
     ".mov",
     ".avi",
     ".mkv",
@@ -57,7 +58,7 @@ DEFAULT_MAX_VIDEO_SIZE = 100 * 1024 * 1024  # 100 MB
 # Maximum audio file size (bytes) - 50 MB for audio recordings
 DEFAULT_MAX_AUDIO_SIZE = 50 * 1024 * 1024  # 50 MB
 
-VIDEO_EXTENSIONS: Set[str] = {".mp4", ".mov", ".avi", ".mkv"}
+VIDEO_EXTENSIONS: Set[str] = {".mp4", ".m4v", ".mov", ".avi", ".mkv"}
 
 AUDIO_EXTENSIONS: Set[str] = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm"}
 

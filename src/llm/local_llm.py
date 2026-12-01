@@ -108,8 +108,9 @@ class OllamaBackend:
             f"Ollama model '{target}' is not available.\n"
             f"1. Install Ollama from https://ollama.com (Windows installer).\n"
             f"2. Start the Ollama service.\n"
-            f"3. Run: ollama pull {target}\n"
-            f"4. Restart this application.\n"
+            f"3. Start scripts\\start_ollama_windows.bat (sets OLLAMA_MODELS inside the project).\n"
+            f"4. Run: ollama pull {target} with OLLAMA_MODELS set to the same project folder.\n"
+            f"5. Restart this application.\n"
         )
 
     @staticmethod
@@ -123,7 +124,7 @@ class OllamaBackend:
                 "The local AI service returned a temporary error (HTTP 500/503). "
                 "This usually means a model was still loading or ran out of memory. "
                 "Please retry; if it continues, restart Ollama with "
-                "start_ollama_h.bat and try again."
+                "scripts\\start_ollama_windows.bat and try again."
             )
         if isinstance(exc, urllib.error.URLError) or "timed out" in lowered:
             return f"Ollama connection error: {exc}. Is the Ollama service running?"

@@ -7,10 +7,22 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+PROJECT_ROOT = Path(__file__).resolve().parent
+project_hf_cache = Path(
+    os.getenv("HF_HOME", str(PROJECT_ROOT / "cache" / "huggingface"))
+)
+if not project_hf_cache.is_absolute():
+    project_hf_cache = PROJECT_ROOT / project_hf_cache
+os.environ["HF_HOME"] = str(project_hf_cache.resolve())
+os.environ.setdefault("HF_HUB_CACHE", str(project_hf_cache.resolve() / "hub"))
+os.environ.setdefault("WHISPER_MODEL_SIZE", "tiny")
+os.environ.setdefault("WHISPER_CPU_THREADS", "1")
+os.environ.setdefault("WHISPER_COMPUTE_TYPE", "int8")
+
 # Use the project-local Ollama model directory by default.
 import os
 if not os.getenv("OLLAMA_MODELS"):
-    _ollama_models_dir = str(Path(__file__).parent / "models" / "ollama")
+    _ollama_models_dir = str(PROJECT_ROOT / "models" / "ollama")
     os.environ["OLLAMA_MODELS"] = _ollama_models_dir
 
 # Centralized configuration and logging
@@ -33,6 +45,7 @@ from src.courses.knowledge_version_service import ensure_knowledge_version_table
 from src.courses.audio_recording_service import ensure_audio_tables
 from src.analytics.activity_service import ensure_activity_tables
 from src.analytics.assessment_service import ensure_assessment_tables
+from src.assessment.diagnostic_service import ensure_diagnostic_tables
 
 configure_logging()
 logger = get_logger(__name__)
@@ -44,7 +57,6 @@ except Exception as exc:  # pragma: no cover - config issues are surfaced in UI
     logger.warning("Configuration validation warning: %s", exc)
 
 # Project paths (from centralized config, backward-compatible names retained)
-PROJECT_ROOT = Path(__file__).parent
 DATA_DIR = data_dir()
 MODELS_DIR = models_dir()
 CACHE_DIR = cache_dir()
@@ -316,6 +328,7 @@ def initialize_pipeline():
                 ensure_audio_tables(meta_db_path)
                 ensure_activity_tables(meta_db_path)
                 ensure_assessment_tables(meta_db_path)
+                ensure_diagnostic_tables(meta_db_path)
                 _ensure_core_tables(meta_db_path)
             except Exception as _tbl_err:
                 logger.warning("Safety table creation skipped: %s", _tbl_err)
@@ -458,6 +471,7 @@ def _render_page(page: str) -> None:
         course_management,
         assignments_evaluations,
         students_analytics,
+        student_diagnostic_report,
         student_dashboard,
         my_learning,
         student_submissions,
@@ -474,6 +488,7 @@ def _render_page(page: str) -> None:
         "course_management": course_management.render,
         "assignments_evaluations": assignments_evaluations.render,
         "students_analytics": students_analytics.render,
+        "student_diagnostic_report": student_diagnostic_report.render,
         "student_dashboard": student_dashboard.render,
         "my_learning": my_learning.render,
         "student_submissions": student_submissions.render,

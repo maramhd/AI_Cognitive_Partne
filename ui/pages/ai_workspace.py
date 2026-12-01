@@ -461,7 +461,7 @@ def _citations_from_sources(sources: list) -> list:
             cite += f" | {location}"
         elif src.get("page_number"):
             cite += f", Page: {src['page_number']}"
-        if timestamp:
+        if timestamp and not location:
             cite += f" | Time: {timestamp}"
         excerpt = src.get("excerpt")
         if excerpt:
@@ -624,7 +624,7 @@ def _render_image_explainer(
     with question_col:
         image_question = st.text_input(
             "Question about the image",
-            placeholder="اشرح الصورة / Describe this image...",
+            placeholder="Describe this image...",
             key="ws_explain_img_q",
             label_visibility="collapsed",
         )

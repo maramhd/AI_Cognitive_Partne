@@ -41,7 +41,7 @@ class UnifiedDocumentProcessor:
         elif ext in {".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp"}:
             from src.image_processing.ocr_processor import OCRProcessor
             return OCRProcessor().process_image(str(file_path))
-        elif ext in {".mp4", ".mov", ".avi", ".mkv"}:
+        elif ext in {".mp4", ".m4v", ".mov", ".avi", ".mkv"}:
             from src.video_processing.video_processor import VideoProcessor
             return VideoProcessor().process_video(str(file_path))
         elif ext in {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm"}:
@@ -53,5 +53,5 @@ class UnifiedDocumentProcessor:
     def get_supported_formats(self) -> set:
         return {".pdf", ".txt", ".md", ".docx", ".pptx", ".xlsx", ".csv",
                 ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp",
-                ".mp4", ".mov", ".avi", ".mkv",
+                ".mp4", ".m4v", ".mov", ".avi", ".mkv",
                 ".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm"}

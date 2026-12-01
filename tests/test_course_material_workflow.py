@@ -96,7 +96,10 @@ def test_real_pdf_teacher_student_workflow_and_restart(tmp_path):
         assert document["status"] == "ready"
         assert document["governance_status"] == "pending_review"
         assert document["enabled"] is False
-        assert document["chunk_count"] == expected_chunks[name]
+        # Minimum expected chunks. When a vision model (moondream) is
+        # installed, image extraction adds an optional visual-description
+        # chunk per image, so the real count can be higher.
+        assert document["chunk_count"] >= expected_chunks[name]
         assert document["total_pages"] == (13 if name == "Лекция 2.pdf" else 8)
 
     assert service.list_student_materials(

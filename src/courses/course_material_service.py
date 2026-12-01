@@ -771,6 +771,36 @@ class CourseMaterialService:
                 ) from error
         return deleted_chunks
 
+    def reprocess_video(self, doc_id: str, course_id: str) -> Dict[str, Any]:
+        """Re-run video transcription and indexing for an existing course video.
+
+        The existing document is replaced through the regular ingestion
+        workflow, which resets approval and publication so the teacher can
+        review the newly extracted transcript before students access it.
+        """
+        document = self._get_document(doc_id)
+        if document["course_id"] != course_id:
+            raise PermissionError("The material does not belong to this course.")
+        extension = Path(document["filename"]).suffix.lower()
+        if extension not in VIDEO_EXTENSIONS:
+            raise ValueError("Only video materials can be reprocessed.")
+        stored_path = self._resolve_file_path(document)
+        if stored_path is None:
+            raise FileNotFoundError("The stored video file is unavailable.")
+
+        index_health = self.vector_store.consistency_check()
+        if not index_health["consistent"]:
+            raise RuntimeError(
+                "Video transcription cannot be retried while the FAISS index and "
+                "SQLite metadata are inconsistent. Run the controlled index "
+                "recovery workflow first."
+            )
+
+        content = stored_path.read_bytes()
+        filename = document["filename"]
+        self.delete_material(doc_id, course_id)
+        return self.import_document(filename, content, course_id)
+
     def list_course_materials(self, course_id: str) -> List[Dict[str, Any]]:
         return [
             document

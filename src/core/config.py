@@ -161,6 +161,21 @@ def hf_home() -> Optional[str]:
     return os.getenv("HF_HOME")
 
 
+def hf_hub_cache() -> str:
+    """Return the Hugging Face Hub cache path, anchored to the project if relative."""
+    cache = os.getenv("HF_HUB_CACHE")
+    if cache:
+        cache_path = Path(cache)
+        if not cache_path.is_absolute():
+            cache_path = _PROJECT_ROOT / cache_path
+        return str(cache_path.resolve())
+
+    home = Path(hf_home()) if hf_home() else _PROJECT_ROOT / "cache" / "huggingface"
+    if not home.is_absolute():
+        home = _PROJECT_ROOT / home
+    return str((home / "hub").resolve())
+
+
 def torch_home() -> Optional[str]:
     """Return the TORCH_HOME cache path, or None if not set."""
     return os.getenv("TORCH_HOME")

@@ -13,6 +13,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.core.config import hf_hub_cache
 from src.document_processing.doc_processor import DocumentChunk
 
 logger = logging.getLogger(__name__)
@@ -116,7 +117,10 @@ class AudioProcessor:
                 device = os.getenv("WHISPER_DEVICE", "cpu")
                 compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
                 self._whisper_model = WhisperModel(
-                    model_size, device=device, compute_type=compute_type
+                    model_size,
+                    device=device,
+                    compute_type=compute_type,
+                    download_root=hf_hub_cache(),
                 )
                 self._whisper_initialized = True
             except Exception as exc:

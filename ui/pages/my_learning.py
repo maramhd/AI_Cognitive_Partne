@@ -35,6 +35,7 @@ from ui.navigation import (
     require_role,
 )
 from src.analytics.activity_service import record_activity
+from src.security.security import VIDEO_EXTENSIONS
 
 
 def _get_db_path() -> str:
@@ -105,7 +106,10 @@ def _file_type_label(source_type: str) -> str:
 
 def _media_type_badge(source_type: str) -> str:
     """Return a badge variant and label for a media type."""
-    if source_type == "video":
+    if (
+        str(source_type).lower() == "video"
+        or f".{str(source_type).lower().lstrip('.')}" in VIDEO_EXTENSIONS
+    ):
         return "secondary", "Video"
     if source_type == "audio":
         return "attention", "Audio"
@@ -511,7 +515,10 @@ def _render_preview(pipeline: Optional[Dict[str, Any]]) -> None:
             st.audio(file_bytes, format="audio/mpeg", key="preview_audio_player")
         except Exception as error:
             st.error(f"Could not play audio: {error}")
-    elif source_type == "video":
+    elif (
+        str(source_type).lower() == "video"
+        or f".{str(source_type).lower().lstrip('.')}" in VIDEO_EXTENSIONS
+    ):
         st.markdown("### Video Player")
         try:
             file_bytes = service.read_student_file(student_id, doc_id)

@@ -15,9 +15,12 @@ import tempfile
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
+from src.core.config import hf_hub_cache
 from src.document_processing.doc_processor import DocumentChunk
 
 logger = logging.getLogger(__name__)
+
+TRANSCRIPTION_CHUNK_SECONDS = 300
 
 
 def _friendly_transcription_error(exc: Exception) -> str:
@@ -25,8 +28,9 @@ def _friendly_transcription_error(exc: Exception) -> str:
     text = str(exc).lower()
     if any(token in text for token in ("memory", "mkl_malloc", "alloc", "out of memory")):
         return (
-            "Audio transcription is unavailable on this device (insufficient memory). "
-            "The video was saved with metadata only; upload a text transcript to make it searchable."
+            "Speech transcription could not allocate enough memory. The video was "
+            "saved without searchable speech. Try WHISPER_MODEL_SIZE=tiny and "
+            "WHISPER_CPU_THREADS=1, then retry transcription."
         )
     return f"Audio transcription failed: {exc}"
 
@@ -69,6 +73,7 @@ class VideoProcessor:
         self.max_frames = max_frames
         self._whisper_model = None
         self._whisper_failed = False
+        self._whisper_error: Optional[Exception] = None
 
     def _get_whisper_model(self):
         if self._whisper_model is None and not self._whisper_failed:
@@ -79,6 +84,9 @@ class VideoProcessor:
                     self.whisper_model_size,
                     device=os.getenv("WHISPER_DEVICE", "cpu"),
                     compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "int8"),
+                    cpu_threads=max(1, int(os.getenv("WHISPER_CPU_THREADS", "2"))),
+                    num_workers=1,
+                    download_root=hf_hub_cache(),
                 )
                 logger.info("Whisper model loaded")
             except ImportError:
@@ -86,10 +94,9 @@ class VideoProcessor:
                 self._whisper_failed = True
                 raise
             except Exception as exc:
-                # Cache the failure so every subsequent video does not retry
-                # a model that cannot be allocated on this machine.
                 logger.error(f"Whisper model could not be loaded: {exc}")
                 self._whisper_failed = True
+                self._whisper_error = exc
                 self._whisper_model = None
         return self._whisper_model
 
@@ -113,6 +120,47 @@ class VideoProcessor:
             return os.path.exists(output_path)
         except Exception as e:
             logger.error(f"Audio extraction error: {e}")
+            return False
+
+    def _extract_audio_segment(
+        self,
+        video_path: str,
+        output_path: str,
+        start_seconds: float,
+        duration_seconds: float,
+    ) -> bool:
+        """Extract a bounded audio segment to avoid loading a whole video in RAM."""
+        ffmpeg_bin = _find_ffmpeg()
+        if not ffmpeg_bin:
+            logger.error("FFmpeg binary not found. Install FFmpeg and add to PATH.")
+            return False
+        try:
+            result = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-ss", str(start_seconds),
+                    "-i", video_path,
+                    "-t", str(duration_seconds),
+                    "-vn",
+                    "-acodec", "pcm_s16le",
+                    "-ar", "16000",
+                    "-ac", "1",
+                    "-y", output_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if result.returncode != 0:
+                logger.error(
+                    "FFmpeg audio segment extraction failed at %.1fs: %s",
+                    start_seconds,
+                    result.stderr,
+                )
+                return False
+            return os.path.exists(output_path)
+        except Exception as exc:
+            logger.error("Audio segment extraction error at %.1fs: %s", start_seconds, exc)
             return False
 
     def _get_video_duration(self, video_path: str) -> Optional[float]:
@@ -177,135 +225,70 @@ class VideoProcessor:
             raise FileNotFoundError(f"File not found: {file_path}")
 
         logger.info(f"Processing video: {file_path.name}")
-        chunks = []
-
-        # Get video duration
+        chunks: List[DocumentChunk] = []
         duration = self._get_video_duration(str(file_path))
         logger.info(f"Video duration: {duration}s")
+        if duration is None or duration <= 0:
+            chunks.append(self._transcription_status_chunk(
+                file_path.name, None,
+                "Could not determine video duration; speech was not transcribed.",
+                "duration_unavailable",
+            ))
+        else:
+            try:
+                model = self._get_whisper_model()
+                if model is None:
+                    if self._whisper_error:
+                        raise RuntimeError(
+                            f"Could not initialize the speech model: {self._whisper_error}"
+                        ) from self._whisper_error
+                    raise RuntimeError("The speech-to-text model is unavailable.")
 
-        # Extract audio
-        audio_path = os.path.join(tempfile.gettempdir(), f"{file_path.stem}_audio.wav")
-        if not self._extract_audio(str(file_path), audio_path):
-            logger.error("Audio extraction failed")
-            # Return metadata-only chunk
-            chunk = DocumentChunk(
-                content=f"[Video: {file_path.name}] Duration: {duration}s. Audio extraction failed.",
-                source_file=file_path.name,
-                source_type="video",
-                page_number=None,
-                chunk_index=0,
-                metadata={
-                    "video_duration": duration,
-                    "audio_extracted": False,
-                    "source_type_detail": "video",
-                    "evidence_origin": "metadata_only",
-                    "media_type": "video",
-                },
-            )
-            return [chunk]
+                segment_list = []
+                with tempfile.TemporaryDirectory(prefix="acp_video_audio_") as temp_dir:
+                    for start in range(0, int(duration + 1), TRANSCRIPTION_CHUNK_SECONDS):
+                        segment_duration = min(
+                            TRANSCRIPTION_CHUNK_SECONDS, duration - start
+                        )
+                        if segment_duration <= 0:
+                            continue
+                        audio_path = os.path.join(temp_dir, f"audio_{start:010d}.wav")
+                        if not self._extract_audio_segment(
+                            str(file_path), audio_path, start, segment_duration
+                        ):
+                            raise RuntimeError(
+                                f"Could not extract audio near {self._format_timestamp(start)}."
+                            )
+                        segments, _ = model.transcribe(
+                            audio_path,
+                            beam_size=1,
+                            vad_filter=True,
+                            condition_on_previous_text=False,
+                        )
+                        for segment in segments:
+                            text = (getattr(segment, "text", "") or "").strip()
+                            if not text:
+                                continue
+                            segment_list.append({
+                                "start": float(segment.start) + start,
+                                "end": float(segment.end) + start,
+                                "text": text,
+                            })
 
-        # Transcribe
-        try:
-            model = self._get_whisper_model()
-            if model is None:
-                raise RuntimeError(
-                    "Speech-to-text model is unavailable on this device (memory limit)."
-                )
-            segments, info = model.transcribe(audio_path, beam_size=5)
-
-            segment_list = []
-            for segment in segments:
-                segment_list.append({
-                    "start": segment.start,
-                    "end": segment.end,
-                    "text": segment.text.strip(),
-                })
-
-            logger.info(f"Transcribed {len(segment_list)} segments")
-
-            # Create chunks from transcript segments
-            # Group segments into chunks of ~30 seconds or ~500 chars
-            current_text = []
-            current_start = None
-            current_end = None
-            chunk_index = 0
-
-            for seg in segment_list:
-                if current_start is None:
-                    current_start = seg["start"]
-                current_end = seg["end"]
-                current_text.append(seg["text"])
-
-                # Check if we should create a chunk
-                combined = " ".join(current_text)
-                if len(combined) > 500 or (current_end - current_start) > 30:
-                    timestamp_str = f"{self._format_timestamp(current_start)} - {self._format_timestamp(current_end)}"
-                    content = f"[Video: {file_path.name}] [{timestamp_str}]\n{combined}"
-                    chunk = DocumentChunk(
-                        content=content,
-                        source_file=file_path.name,
-                        source_type="video",
-                        page_number=None,
-                        chunk_index=chunk_index,
-                        metadata={
-                            "video_timestamp_start": current_start,
-                            "video_timestamp_end": current_end,
-                            "timestamp_display": timestamp_str,
-                            "transcript_text": combined,
-                            "source_type_detail": "video",
-                            "evidence_origin": "transcript",
-                            "media_type": "video",
-                        },
-                    )
-                    chunks.append(chunk)
-                    chunk_index += 1
-                    current_text = []
-                    current_start = None
-
-            # Process remaining
-            if current_text:
-                combined = " ".join(current_text)
-                if current_start is None:
-                    current_start = segment_list[-1]["start"] if segment_list else 0
-                    current_end = segment_list[-1]["end"] if segment_list else 0
-                timestamp_str = f"{self._format_timestamp(current_start)} - {self._format_timestamp(current_end)}"
-                content = f"[Video: {file_path.name}] [{timestamp_str}]\n{combined}"
-                chunk = DocumentChunk(
-                    content=content,
-                    source_file=file_path.name,
-                    source_type="video",
-                    page_number=None,
-                    chunk_index=chunk_index,
-                    metadata={
-                        "video_timestamp_start": current_start,
-                        "video_timestamp_end": current_end,
-                        "timestamp_display": timestamp_str,
-                        "transcript_text": combined,
-                        "source_type_detail": "video",
-                    },
-                )
-                chunks.append(chunk)
-                chunk_index += 1
-
-        except Exception as e:
-            logger.error(f"Transcription failed: {e}")
-            friendly = _friendly_transcription_error(e)
-            chunk = DocumentChunk(
-                content=f"[Video: {file_path.name}] {friendly}",
-                source_file=file_path.name,
-                source_type="video",
-                page_number=None,
-                chunk_index=0,
-                metadata={
-                    "video_duration": duration,
-                    "transcription_error": str(e),
-                    "transcription_message": friendly,
-                    "source_type_detail": "video",
-                    "evidence_origin": "metadata_only",
-                    "media_type": "video",
-                },
-            )
-            chunks.append(chunk)
+                logger.info("Transcribed %s segments", len(segment_list))
+                chunks.extend(self._build_transcript_chunks(file_path.name, segment_list))
+                if not chunks:
+                    chunks.append(self._transcription_status_chunk(
+                        file_path.name, duration,
+                        "No speech was detected in this video.",
+                        "no_speech_detected",
+                    ))
+            except Exception as exc:
+                logger.error("Transcription failed: %s", exc)
+                friendly = _friendly_transcription_error(exc)
+                chunks.append(self._transcription_status_chunk(
+                    file_path.name, duration, friendly, "metadata_only", exc
+                ))
 
         # Extract frames (optional, store metadata)
         try:
@@ -321,7 +304,7 @@ class VideoProcessor:
                     source_file=file_path.name,
                     source_type="video",
                     page_number=None,
-                    chunk_index=chunk_index,
+                    chunk_index=len(chunks),
                     metadata={
                         "frame_timestamps": [ts for ts, _ in frames],
                         "frame_paths": [p for _, p in frames],
@@ -334,15 +317,87 @@ class VideoProcessor:
         except Exception as e:
             logger.warning(f"Frame extraction failed: {e}")
 
-        # Clean up audio file
-        try:
-            if os.path.exists(audio_path):
-                os.unlink(audio_path)
-        except Exception:
-            pass
-
         logger.info(f"Processed video: {len(chunks)} chunks")
         return chunks
+
+    def _build_transcript_chunks(
+        self, filename: str, segments: List[Dict[str, Any]]
+    ) -> List[DocumentChunk]:
+        """Group nearby transcript segments while retaining absolute timestamps."""
+        chunks: List[DocumentChunk] = []
+        current_segments: List[Dict[str, Any]] = []
+
+        def append_chunk() -> None:
+            if not current_segments:
+                return
+            start = current_segments[0]["start"]
+            end = current_segments[-1]["end"]
+            transcript = " ".join(item["text"] for item in current_segments)
+            timestamp = (
+                f"{self._format_timestamp(start)} - {self._format_timestamp(end)}"
+            )
+            chunks.append(DocumentChunk(
+                content=f"[Video: {filename}] [{timestamp}]\n{transcript}",
+                source_file=filename,
+                source_type="video",
+                page_number=None,
+                chunk_index=len(chunks),
+                metadata={
+                    "video_timestamp_start": start,
+                    "video_timestamp_end": end,
+                    "timestamp_display": timestamp,
+                    "transcript_text": transcript,
+                    "source_type_detail": "video",
+                    "evidence_origin": "transcript",
+                    "media_type": "video",
+                },
+            ))
+            current_segments.clear()
+
+        for segment in segments:
+            text = str(segment.get("text") or "").strip()
+            if not text:
+                continue
+            if current_segments:
+                proposed_text = " ".join(
+                    [item["text"] for item in current_segments] + [text]
+                )
+                proposed_duration = segment["end"] - current_segments[0]["start"]
+                if len(proposed_text) > 500 or proposed_duration > 30:
+                    append_chunk()
+            current_segments.append({
+                "start": float(segment["start"]),
+                "end": float(segment["end"]),
+                "text": text,
+            })
+        append_chunk()
+        return chunks
+
+    def _transcription_status_chunk(
+        self,
+        filename: str,
+        duration: Optional[float],
+        message: str,
+        evidence_origin: str,
+        error: Optional[Exception] = None,
+    ) -> DocumentChunk:
+        metadata = {
+            "video_duration": duration,
+            "transcription_message": message,
+            "source_type_detail": "video",
+            "evidence_origin": evidence_origin,
+            "media_type": "video",
+        }
+        if error is not None:
+            metadata["transcription_error"] = str(error)
+        return DocumentChunk(
+            content=f"[Video: {filename}] {message}",
+            source_file=filename,
+            source_type="video",
+            page_number=None,
+            chunk_index=0,
+            metadata=metadata,
+        )
 
     def is_ffmpeg_available(self) -> bool:
         ffmpeg_bin = _find_ffmpeg()

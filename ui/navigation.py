@@ -27,6 +27,7 @@ TEACHER_NAV: List[Dict[str, str]] = [
     {"label": "Course Management", "page": "course_management"},
     {"label": "Manage Assignments", "page": "assignments_evaluations"},
     {"label": "Manage Students", "page": "students_analytics"},
+    {"label": "Diagnostic Report", "page": "student_diagnostic_report"},
 ]
 
 STUDENT_NAV: List[Dict[str, str]] = [
@@ -87,6 +88,7 @@ def page_title_for(page: str) -> str:
         "course_management": "Course Management",
         "assignments_evaluations": "Assignments & Evaluations",
         "students_analytics": "Students & Analytics",
+        "student_diagnostic_report": "Student Diagnostic Report",
         "my_learning": "My Learning",
         "student_submissions": "My Assignments",
         "student_dashboard": "My Courses",
