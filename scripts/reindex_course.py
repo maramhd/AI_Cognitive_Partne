@@ -15,10 +15,9 @@ Usage example::
         --backup-dir data/faiss_backups \
         --dry-run
 
-The metadata database is opened with ``mode=ro``; no INSERT/UPDATE/DELETE is
-ever issued against it. The rebuilt index keeps the ``chunks.row_id`` values
-as FAISS ids because FAISSVectorStore.search() resolves those ids through the
-metadata database.
+Chunk metadata is read through a read-only connection. Promotion updates only
+the additive active-generation pointer in SQLite; the rebuilt index keeps the
+``chunks.row_id`` values as FAISS ids used by search.
 """
 
 from __future__ import annotations
@@ -31,6 +30,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -401,7 +401,7 @@ def _build_index(
     faiss.normalize_L2(matrix)
     # FAISS ids must stay equal to chunks.row_id for search() to resolve chunks.
     store.index.add_with_ids(matrix, np.array(row_ids, dtype=np.int64))
-    store._save_index()
+    faiss.write_index(store.index, str(temp_index_path))
 
     on_disk = faiss.read_index(str(temp_index_path)).ntotal
     if on_disk != len(row_ids):
@@ -412,18 +412,135 @@ def _build_index(
     return on_disk
 
 
-def _backup_index(target: Path, backup_dir: Path) -> Optional[str]:
+def _backup_index(
+    target: Path, backup_dir: Path, active_path: Optional[Path] = None
+) -> Optional[str]:
     """Copy the existing index to a timestamped backup file, if it exists."""
-    if not target.is_file():
-        print(f"No existing index file at {target}; no backup created.")
+    source = active_path or target
+    if not source.is_file():
+        print(f"No existing index file at {source}; no backup created.")
         return None
     backup_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     suffix = target.suffix or ".bin"
     destination = backup_dir / f"{target.stem}_{timestamp}{suffix}"
-    shutil.copy2(target, destination)
+    shutil.copy2(source, destination)
     print(f"Index backup created: {destination}")
     return str(destination)
+
+
+def _active_index_state(db_path: Path, target: Path) -> Tuple[Path, int]:
+    """Read the active generation, treating a legacy index as generation zero."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        table = conn.execute(
+            """SELECT 1 FROM sqlite_master
+               WHERE type = 'table' AND name = 'vector_index_state'"""
+        ).fetchone()
+        if not table:
+            return target, 0
+        row = conn.execute(
+            """SELECT active_index_path, generation FROM vector_index_state
+               WHERE singleton_id = 1"""
+        ).fetchone()
+        return (Path(row[0]).resolve(), int(row[1])) if row else (target, 0)
+    finally:
+        conn.close()
+
+
+def _activate_rebuilt_generation(
+    db_path: Path,
+    target: Path,
+    built_index: Path,
+    model: str,
+    course_scope: str,
+    vector_count: int,
+) -> Path:
+    """Publish a verified immutable FAISS file with SQLite's active pointer."""
+    conn = sqlite3.connect(str(db_path), timeout=30)
+    generation_path: Optional[Path] = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS vector_index_state (
+                   singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                   active_index_path TEXT NOT NULL,
+                   generation INTEGER NOT NULL DEFAULT 0
+               )"""
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO vector_index_state
+                   (singleton_id, active_index_path, generation)
+               VALUES (1, ?, 0)""",
+            (str(target),),
+        )
+        active = conn.execute(
+            """SELECT active_index_path, generation FROM vector_index_state
+               WHERE singleton_id = 1"""
+        ).fetchone()
+        if not active:
+            raise RuntimeError("Could not initialize the active FAISS generation.")
+        generation = int(active[1])
+        generation += 1
+        generation_path = target.with_name(
+            f"{target.stem}.generation-{generation}-{uuid.uuid4().hex}"
+            f"{target.suffix or '.bin'}"
+        )
+        shutil.copy2(built_index, generation_path)
+        loaded = faiss.read_index(str(generation_path))
+        if loaded.ntotal != vector_count:
+            raise RuntimeError("Staged reindex failed vector-count verification.")
+        expected_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT row_id FROM chunks WHERE row_id IS NOT NULL"
+            ).fetchall()
+        ]
+        actual_ids = set(
+            int(row_id)
+            for row_id in faiss.vector_to_array(loaded.id_map).tolist()
+        )
+        if (
+            len(expected_ids) != len(set(expected_ids))
+            or len(expected_ids) != loaded.ntotal
+            or {int(row_id) for row_id in expected_ids} != actual_ids
+        ):
+            raise RuntimeError(
+                "Rebuilt index does not match every SQLite chunk row ID; "
+                "the active generation was not changed."
+            )
+
+        sidecar = Path(str(generation_path) + ".meta.json")
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "embedding_model": model,
+                    "rebuilt_at": datetime.now().isoformat(),
+                    "course_scope": course_scope,
+                    "vector_count": vector_count,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        conn.execute(
+            """UPDATE vector_index_state
+               SET active_index_path = ?, generation = ?
+               WHERE singleton_id = 1""",
+            (str(generation_path), generation),
+        )
+        conn.commit()
+        return generation_path
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        if generation_path:
+            generation_path.unlink(missing_ok=True)
+            Path(str(generation_path) + ".meta.json").unlink(missing_ok=True)
+        raise
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -552,28 +669,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 vector_count = _build_index(
                     rows, generator, dimension, temp_index_path, scratch_db_path
                 )
-                backup = _backup_index(target, backup_dir)
-                os.replace(str(temp_index_path), str(target))
-
-                # Record the model that produced the new vectors. This sidecar
-                # lets the compatibility guard recognize the rebuilt index
-                # without rewriting legacy chunk metadata in the database.
-                sidecar = Path(str(target) + ".meta.json")
-                sidecar_tmp = sidecar.with_suffix(".tmp")
-                sidecar_tmp.write_text(
-                    json.dumps(
-                        {
-                            "embedding_model": active_model,
-                            "rebuilt_at": datetime.now().isoformat(),
-                            "course_scope": course_id or "all-courses",
-                            "vector_count": vector_count,
-                        },
-                        indent=2,
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
+                active_path, _ = _active_index_state(db_path, target)
+                backup = _backup_index(target, backup_dir, active_path)
+                active_path = _activate_rebuilt_generation(
+                    db_path,
+                    target,
+                    temp_index_path,
+                    active_model,
+                    course_id or "all-courses",
+                    vector_count,
                 )
-                os.replace(str(sidecar_tmp), str(sidecar))
             finally:
                 if temp_index_path.exists():
                     try:
@@ -585,7 +690,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "status": "reindexed",
             "vectors_written": vector_count,
             "backup": backup,
-            "model_sidecar": str(Path(str(target) + ".meta.json")) if vector_count else None,
+            "active_index_path": str(active_path) if vector_count else None,
+            "model_sidecar": (
+                str(Path(str(active_path) + ".meta.json")) if vector_count else None
+            ),
         })
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0

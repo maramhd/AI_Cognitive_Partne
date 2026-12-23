@@ -31,7 +31,7 @@ _MAX_KEYWORDS = 20
 
 
 def ensure_concept_map_tables(db_path: str) -> None:
-    """Create the ``course_concepts`` table if it does not exist."""
+    """Create the course concept map and its optional learning criteria."""
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -50,6 +50,13 @@ def ensure_concept_map_tables(db_path: str) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_course_concepts_course "
             "ON course_concepts(course_id)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS course_concept_criteria (
+                concept_id TEXT PRIMARY KEY,
+                course_id TEXT NOT NULL,
+                learning_criterion TEXT NOT NULL DEFAULT ''
+            )"""
         )
         conn.commit()
 
@@ -83,6 +90,7 @@ def set_concept(
     created_by: Optional[str] = None,
     concept_id: Optional[str] = None,
     sort_order: int = 0,
+    learning_criterion: Optional[str] = None,
 ) -> str:
     """Insert (or update) one concept. Returns the concept id."""
     if not course_id or not str(course_id).strip():
@@ -127,6 +135,16 @@ def set_concept(
                  str(concept_name).strip(), payload, int(next_order),
                  created_by or "", now),
             )
+        if learning_criterion is not None:
+            conn.execute(
+                """INSERT INTO course_concept_criteria
+                   (concept_id, course_id, learning_criterion)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(concept_id) DO UPDATE SET
+                       course_id = excluded.course_id,
+                       learning_criterion = excluded.learning_criterion""",
+                (cid, course_id, str(learning_criterion).strip()[:2000]),
+            )
         conn.commit()
     return cid
 
@@ -137,9 +155,12 @@ def list_concepts(db_path: str, course_id: str) -> List[Dict[str, Any]]:
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            """SELECT * FROM course_concepts
-               WHERE course_id = ?
-               ORDER BY sort_order, lecture_label, concept_name""",
+            """SELECT c.*, COALESCE(d.learning_criterion, '') AS learning_criterion
+               FROM course_concepts c
+               LEFT JOIN course_concept_criteria d
+                 ON d.concept_id = c.concept_id AND d.course_id = c.course_id
+               WHERE c.course_id = ?
+               ORDER BY c.sort_order, c.lecture_label, c.concept_name""",
             (course_id,),
         ).fetchall()
     result: List[Dict[str, Any]] = []
@@ -154,6 +175,10 @@ def delete_concept(db_path: str, course_id: str, concept_id: str) -> bool:
     """Delete one concept from a course map. Returns True when removed."""
     ensure_concept_map_tables(db_path)
     with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "DELETE FROM course_concept_criteria WHERE course_id = ? AND concept_id = ?",
+            (course_id, concept_id),
+        )
         cur = conn.execute(
             "DELETE FROM course_concepts WHERE course_id = ? AND concept_id = ?",
             (course_id, concept_id),

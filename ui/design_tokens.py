@@ -17,23 +17,23 @@ from typing import Final
 # ---------------------------------------------------------------------------
 # Colors — Academic AI palette
 # ---------------------------------------------------------------------------
-COLOR_PRIMARY: Final[str] = "#374151"       # Deep slate (primary brand)
-COLOR_PRIMARY_HOVER: Final[str] = "#1f2937" # Darker slate
-COLOR_PRIMARY_SOFT: Final[str] = "#e5e7eb"  # Light slate tint
-COLOR_PRIMARY_GRADIENT_START: Final[str] = "#4f46e5"   # Indigo
-COLOR_PRIMARY_GRADIENT_END: Final[str] = "#7c3aed"     # Violet
+COLOR_PRIMARY: Final[str] = "#7650D8"
+COLOR_PRIMARY_HOVER: Final[str] = "#6540C2"
+COLOR_PRIMARY_SOFT: Final[str] = "#F0EBFC"
+COLOR_PRIMARY_GRADIENT_START: Final[str] = "#7650D8"
+COLOR_PRIMARY_GRADIENT_END: Final[str] = "#3478E5"
 
-COLOR_SECONDARY: Final[str] = "#06b6d4"     # Cyan accent
-COLOR_SECONDARY_SOFT: Final[str] = "#cffafe"
+COLOR_SECONDARY: Final[str] = "#3478E5"
+COLOR_SECONDARY_SOFT: Final[str] = "#EAF1FD"
 
-COLOR_BACKGROUND: Final[str] = "#f8fafc"    # Slate 50 (page background)
+COLOR_BACKGROUND: Final[str] = "#F3F5F7"
 COLOR_SURFACE: Final[str] = "#ffffff"       # White (cards, surfaces)
 COLOR_SURFACE_ALT: Final[str] = "#f1f5f9"   # Slate 100
 
-COLOR_TEXT_PRIMARY: Final[str] = "#0f172a"   # Slate 900
-COLOR_TEXT_SECONDARY: Final[str] = "#475569" # Slate 600
-COLOR_TEXT_MUTED: Final[str] = "#94a3b8"     # Slate 400
-COLOR_TEXT_INVERSE: Final[str] = "#ffffff"
+COLOR_TEXT_PRIMARY: Final[str] = "#111111"
+COLOR_TEXT_SECONDARY: Final[str] = "#333333"
+COLOR_TEXT_MUTED: Final[str] = "#333333"
+COLOR_TEXT_INVERSE: Final[str] = "#111111"
 
 COLOR_SUCCESS: Final[str] = "#10b981"       # Emerald
 COLOR_SUCCESS_SOFT: Final[str] = "#d1fae5"
@@ -44,8 +44,8 @@ COLOR_CRITICAL_SOFT: Final[str] = "#fee2e2"
 COLOR_INFO: Final[str] = COLOR_SECONDARY
 COLOR_INFO_SOFT: Final[str] = COLOR_SECONDARY_SOFT
 
-COLOR_BORDER: Final[str] = "#e2e8f0"        # Slate 200
-COLOR_BORDER_LIGHT: Final[str] = "#f1f5f9"  # Slate 100
+COLOR_BORDER: Final[str] = "#E5E7EB"
+COLOR_BORDER_LIGHT: Final[str] = "#E5E7EB"
 
 COLOR_SHADOW: Final[str] = "0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1)"
 COLOR_SHADOW_MD: Final[str] = "0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)"
@@ -145,6 +145,7 @@ def design_system_css() -> str:
     return f"""
     <style>
     :root{{
+        color-scheme: light;
         --acp-bg: {COLOR_BACKGROUND};
         --acp-surface: {COLOR_SURFACE};
         --acp-surface-alt: {COLOR_SURFACE_ALT};
@@ -189,7 +190,7 @@ def design_system_css() -> str:
         --acp-transition-slow: {TRANSITION_SLOW};
         --acp-navbar-height: {NAVBAR_HEIGHT};
         /* Enterprise (two-row header / auth) tokens */
-        --acp-ink: #0b0f19;
+        --acp-ink: #111111;
         --acp-ink-2: #111827;
         --acp-blue: #2563eb;
         --acp-blue-dark: #1d4ed8;
@@ -216,12 +217,16 @@ def design_system_css() -> str:
 
     header[data-testid="stHeader"] {{
         height: 0 !important;
-        visibility: hidden !important;
-        overflow: hidden !important;
+        min-height: 0 !important;
+        visibility: visible !important;
+        overflow: visible !important;
     }}
+    [data-testid="stAppDeployButton"],
+    header[data-testid="stHeader"] button[data-testid="stBaseButton-header"],
+    header[data-testid="stHeader"] [data-testid="stMainMenuButton"] {{ display:none !important; }}
 
     /* Hide Streamlit's default sidebar chrome */
-    [data-testid="stSidebarNav"], [data-testid="stSidebarHeader"] {{
+    [data-testid="stSidebarNav"] {{
         display: none !important;
     }}
 
@@ -422,15 +427,46 @@ def design_system_css() -> str:
     [data-testid="stTextInput"] input,
     [data-testid="stTextArea"] textarea,
     [data-testid="stSelectbox"] div[data-baseweb="select"] {{
+        background-color: var(--acp-surface) !important;
+        color: var(--acp-text) !important;
         border-radius: var(--acp-radius-md) !important;
         border: {BORDER_WIDTH} solid var(--acp-border) !important;
         transition: border-color var(--acp-transition-fast), box-shadow var(--acp-transition-fast);
     }}
     [data-testid="stTextInput"] input:focus,
     [data-testid="stTextArea"] textarea:focus {{
+        background-color: var(--acp-surface) !important;
+        color: var(--acp-text) !important;
         border-color: var(--acp-primary) !important;
         box-shadow: 0 0 0 3px var(--acp-primary-soft) !important;
         outline: none !important;
+    }}
+
+    /* Keep native form controls readable regardless of the browser/OS theme. */
+    [data-testid="stTextInput"] input::placeholder,
+    [data-testid="stTextArea"] textarea::placeholder {{
+        color: var(--acp-text-secondary) !important;
+        opacity: 1;
+    }}
+    [data-testid="stTextInput"] input:disabled,
+    [data-testid="stTextArea"] textarea:disabled,
+    [data-testid="stSelectbox"] [aria-disabled="true"] {{
+        background-color: var(--acp-surface-alt) !important;
+        color: var(--acp-text-secondary) !important;
+        opacity: 1 !important;
+        -webkit-text-fill-color: var(--acp-text-secondary) !important;
+    }}
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div {{
+        background-color: var(--acp-surface) !important;
+        color: var(--acp-text) !important;
+    }}
+    [data-baseweb="popover"] [role="option"],
+    [data-baseweb="menu"] {{
+        background-color: var(--acp-surface) !important;
+        color: var(--acp-text) !important;
+    }}
+    [data-testid="stAlert"] {{
+        color: var(--acp-text) !important;
     }}
 
     /* ========== Responsive: stack on narrow viewports ========== */
@@ -477,6 +513,49 @@ def design_system_css() -> str:
     [data-testid="stFileUploader"] > section {{
         padding: {SPACE_4} {SPACE_6};
     }}
+    [data-testid="stFileUploaderDropzone"],
+    [data-testid="stFileUploaderDropzone"] section,
+    [data-testid="stFileUploaderDropzone"] > div,
+    [data-testid="stFileUploaderDropzone"] [data-testid="stMarkdownContainer"] {{
+        background-color: var(--acp-surface-alt) !important;
+        color: var(--acp-text) !important;
+    }}
+    [data-testid="stFileUploaderDropzone"] {{
+        border: 1px dashed var(--acp-border) !important;
+        border-radius: var(--acp-radius-lg) !important;
+        min-height: 54px;
+    }}
+    [data-testid="stFileUploaderDropzone"] button {{
+        background: var(--acp-surface) !important;
+        color: var(--acp-text) !important;
+        border: 1px solid var(--acp-border) !important;
+    }}
+    [data-testid="stFileUploaderDropzone"] small,
+    [data-testid="stFileUploaderDropzone"] span,
+    [data-testid="stFileUploader"] small {{
+        color: var(--acp-text-secondary) !important;
+    }}
+    [data-testid="stExpander"] details,
+    [data-testid="stExpander"] details > div,
+    [data-testid="stExpander"] [data-testid="stExpanderDetails"] {{
+        background-color: #FFFFFF !important;
+        color: #111111 !important;
+        border-color: #E5E7EB !important;
+    }}
+    [data-testid="stExpander"] summary {{
+        background-color: #F8F9FB !important;
+        color: #111111 !important;
+        border: 1px solid #E5E7EB !important;
+        border-radius: 8px !important;
+    }}
+    [data-testid="stExpander"] summary:hover {{
+        background-color: #F0EBFC !important;
+    }}
+    [data-testid="stExpander"] summary *,
+    [data-testid="stExpander"] [data-testid="stMarkdownContainer"] *,
+    [data-testid="stExpander"] [data-testid="stMarkdownContainer"] {{
+        color: #111111 !important;
+    }}
 
     /* Text inputs and selectboxes bounded */
     [data-testid="stTextInput"] > div > div,
@@ -488,7 +567,18 @@ def design_system_css() -> str:
     /* Prevent horizontal overflow on any container */
     .acp-page,
     [data-testid="stAppViewContainer"] > .main {{
-        overflow-x: hidden;
+        min-width: 0;
+        max-width: 100%;
+    }}
+    [data-testid="stHorizontalBlock"],
+    [data-testid="column"],
+    [data-testid="stVerticalBlock"] {{
+        min-width: 0;
+    }}
+    [data-testid="stDataFrame"],
+    .acp-table {{
+        max-width: 100%;
+        overflow-x: auto;
     }}
 
     /* ========== Empty state ========== */
@@ -671,6 +761,67 @@ def design_system_css() -> str:
     }}
     .acp-citation--audio {{
         border-left: 3px solid var(--acp-attention);
+    }}
+
+    /* ========== Interactive inline citation markers + hover cards ========== */
+    .citation-number {{
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 1.15rem;
+        height: 1.15rem;
+        padding: 0 4px;
+        margin: 0 2px;
+        background: var(--acp-primary-soft);
+        color: var(--acp-primary);
+        border: 1px solid var(--acp-primary);
+        border-radius: 999px;
+        font-size: 0.65rem;
+        font-weight: 700;
+        line-height: 1;
+        vertical-align: super;
+        cursor: help;
+        z-index: 50;
+    }}
+    .citation-number:hover {{
+        background: var(--acp-primary);
+        color: var(--acp-text-inverse);
+    }}
+    .citation-tooltip {{
+        display: none;
+        position: absolute;
+        bottom: 140%;
+        left: 50%;
+        transform: translateX(-50%);
+        width: 21rem;
+        max-width: 70vw;
+        background: var(--acp-surface);
+        color: var(--acp-text);
+        border: 1px solid var(--acp-border);
+        border-radius: var(--acp-radius-md);
+        box-shadow: var(--acp-shadow);
+        padding: 0.6rem 0.75rem;
+        font-size: 0.75rem;
+        font-weight: 400;
+        line-height: 1.5;
+        text-align: left;
+        z-index: 10000;
+    }}
+    .citation-number:hover .citation-tooltip {{
+        display: block;
+    }}
+    .tooltip-source {{
+        font-weight: 600;
+        color: var(--acp-primary);
+        margin-bottom: 0.3rem;
+        word-break: break-word;
+    }}
+    .tooltip-content {{
+        color: var(--acp-text-secondary);
+        max-height: 11rem;
+        overflow-y: auto;
+        word-break: break-word;
     }}
 
     /* ========== Media player ========== */
@@ -909,8 +1060,8 @@ def design_system_css() -> str:
     .acp-hdr-logo {{
         width: 34px;
         height: 34px;
-        background: var(--acp-ink);
-        color: #ffffff;
+        background: linear-gradient(145deg, #F5F0FF 0%, #EEE9FB 55%, #EAF1FD 100%);
+        color: #111111;
         display: flex;
         align-items: center;
         justify-content: center;
@@ -927,7 +1078,7 @@ def design_system_css() -> str:
     .acp-hdr-name {{
         font-weight: 700;
         font-size: 0.95rem;
-        color: var(--acp-ink);
+        color: #111111;
         white-space: nowrap;
     }}
     .acp-hdr-tag {{
@@ -1019,8 +1170,8 @@ def design_system_css() -> str:
         width: 30px;
         height: 30px;
         border-radius: 50%;
-        background: var(--acp-ink);
-        color: #ffffff;
+        background: #EAF1FD;
+        color: #111111;
         display: flex;
         align-items: center;
         justify-content: center;
@@ -1056,8 +1207,8 @@ def design_system_css() -> str:
         box-shadow: 0 24px 50px -28px rgba(15, 23, 42, 0.35);
     }}
     [data-testid="stHorizontalBlock"]:has(.acp-auth-marker) > div[data-testid="stColumn"]:nth-of-type(1) {{
-        background: var(--acp-ink);
-        color: #ffffff;
+        background: linear-gradient(145deg, #F5F0FF 0%, #EEE9FB 55%, #EAF1FD 100%);
+        color: #111111;
         padding: 52px 46px;
         min-height: 640px;
     }}
@@ -1088,13 +1239,13 @@ def design_system_css() -> str:
     .acp-auth-brand__logo-name {{
         font-weight: 700;
         font-size: 0.95rem;
-        color: #ffffff;
+        color: #111111;
     }}
     .acp-auth-brand__eyebrow {{
         font-size: 0.66rem;
         letter-spacing: 0.16em;
         text-transform: uppercase;
-        color: #9ca3af;
+        color: #333333;
         margin-bottom: 16px;
     }}
     .acp-auth-brand__title {{
@@ -1102,16 +1253,16 @@ def design_system_css() -> str:
         line-height: 1.08;
         font-weight: 700;
         letter-spacing: -0.02em;
-        color: #ffffff;
+        color: #111111;
         margin: 0 0 18px 0;
     }}
     .acp-auth-brand__title span {{
-        color: #93c5fd;
+        color: #111111;
     }}
     .acp-auth-brand__lead {{
         font-size: 0.9rem;
         line-height: 1.7;
-        color: #d1d5db;
+        color: #333333;
         margin-bottom: 30px;
         max-width: 380px;
     }}
@@ -1126,7 +1277,7 @@ def design_system_css() -> str:
         align-items: center;
         gap: 10px;
         font-size: 0.84rem;
-        color: #e5e7eb;
+        color: #111111;
     }}
     .acp-auth-brand__dot {{
         width: 6px;
@@ -1136,9 +1287,9 @@ def design_system_css() -> str:
     }}
     .acp-auth-brand__foot {{
         padding-top: 20px;
-        border-top: 1px solid rgba(255, 255, 255, 0.12);
+        border-top: 1px solid #D9CEF6;
         font-size: 0.72rem;
-        color: #9ca3af;
+        color: #333333;
         display: flex;
         align-items: center;
         gap: 8px;
@@ -1167,7 +1318,7 @@ def design_system_css() -> str:
     [data-testid="stHorizontalBlock"]:has(.acp-auth-marker) [data-testid="stButton"] button[data-testid="stBaseButton-primary"] {{
         background: var(--acp-blue) !important;
         border-color: var(--acp-blue) !important;
-        color: #ffffff !important;
+        color: #111111 !important;
     }}
     [data-testid="stHorizontalBlock"]:has(.acp-auth-marker) [data-testid="stButton"] button[data-testid="stBaseButton-primary"]:hover {{
         background: var(--acp-blue-dark) !important;
@@ -1292,5 +1443,275 @@ def design_system_css() -> str:
             font-size: 1.5rem;
         }}
     }}
+
+    /* On phones, keep the brand/actions on row one and expose all role
+       navigation in a scrollable second row instead of compressing it into
+       the narrow middle column (which made the account label overlap links). */
+    @media (max-width: 640px) {{
+        :root {{ --acp-header-h: 104px; }}
+        [data-testid="stHorizontalBlock"]:has(.acp-hdr-marker) {{
+            height: 104px;
+            padding: 0 10px;
+            overflow: visible;
+        }}
+        [data-testid="stHorizontalBlock"]:has(.acp-hdr-marker) > div[data-testid="stColumn"]:has(.acp-hdr-nav-marker) {{
+            position: absolute;
+            top: 54px;
+            left: 0;
+            right: 0;
+            width: 100%;
+            height: 50px;
+            padding: 0 8px;
+            background: #ffffff;
+            border-top: 1px solid var(--acp-line);
+            overflow-x: auto;
+            overflow-y: hidden;
+        }}
+        div[data-testid="stColumn"]:has(.acp-hdr-nav-marker) [data-testid="stHorizontalBlock"] {{
+            width: max-content;
+            min-width: max-content;
+            flex-wrap: nowrap;
+            justify-content: flex-start;
+            gap: 4px;
+        }}
+        div[data-testid="stColumn"]:has(.acp-hdr-nav-marker) [data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{
+            flex: 0 0 auto;
+            width: auto !important;
+        }}
+        div[data-testid="stColumn"]:has(.acp-hdr-nav-marker) [data-testid="stButton"] button {{
+            width: max-content;
+            min-width: 72px;
+            height: 46px;
+            padding: 0 8px;
+            white-space: nowrap;
+            overflow: visible;
+        }}
+        .acp-hdr-user__text {{ display: none; }}
+    }}
+
+    /* Dashboard refresh: light surfaces, readable ink, and purple/blue accents. */
+    :root {{
+        --acp-bg: #F3F5F7; --acp-surface: #FFFFFF; --acp-surface-alt: #F8F9FB;
+        --acp-text: #111111; --acp-text-secondary: #333333; --acp-text-muted: #333333;
+        --acp-text-inverse: #111111; --acp-border: #E5E7EB; --acp-border-light: #E5E7EB;
+        --acp-primary: #7650D8; --acp-primary-hover: #6540C2; --acp-primary-soft: #F0EBFC;
+        --acp-secondary: #3478E5; --acp-secondary-soft: #EAF1FD;
+        --acp-gradient-primary: linear-gradient(135deg, #7650D8, #3478E5);
+        --acp-gradient-mesh: none;
+    }}
+    html, body, [data-testid="stApp"], [data-testid="stAppViewContainer"],
+    [data-testid="stAppViewContainer"] > .main {{ background:#F3F5F7 !important; color:#111111 !important; }}
+    [data-testid="stApp"] :is(p, span, label, small, strong, em, li, th, td, h1, h2, h3, h4, h5, h6,
+      [data-testid="stMarkdownContainer"], [data-testid="stWidgetLabel"], [data-testid="stMetricValue"],
+      [data-testid="stMetricLabel"], [data-testid="stAlert"], button),
+    [data-baseweb="popover"] *, [data-baseweb="menu"] *, [role="listbox"] *, [role="option"] {{
+        color:#111111 !important;
+    }}
+    [data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea,
+    [data-testid="stNumberInput"] input, [data-testid="stDateInput"] input,
+    [data-testid="stSelectbox"] input, [data-testid="stMultiSelect"] input,
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div {{
+        color:#111111 !important; background:#FFFFFF !important; -webkit-text-fill-color:#111111 !important;
+    }}
+    [data-testid="stTextInput"] input::placeholder, [data-testid="stTextArea"] textarea::placeholder {{ color:#333333 !important; }}
+    [data-testid="stTextInput"] input:disabled, [data-testid="stTextArea"] textarea:disabled {{ background:#F3F5F7 !important; }}
+    /* Streamlit selectbox menus render in a portaled virtual dropdown whose
+       default background follows the dark Streamlit theme, not the page CSS. */
+    [data-testid$="VirtualDropdown"], [data-testid="stMultiSelectDropdown"] {{
+        background:#FFFFFF !important; color:#111111 !important;
+        border:1px solid #E5E7EB !important; box-shadow:0 8px 24px rgba(17,17,17,.12) !important;
+    }}
+    [data-testid$="VirtualDropdown"] [role="listbox"],
+    [data-testid$="VirtualDropdown"] [role="option"],
+    [data-testid="stMultiSelectDropdown"] [role="listbox"],
+    [data-testid="stMultiSelectDropdown"] [role="option"] {{
+        background:#FFFFFF !important; color:#111111 !important;
+        -webkit-text-fill-color:#111111 !important;
+    }}
+    [data-testid$="VirtualDropdown"] [role="option"]:hover,
+    [data-testid$="VirtualDropdown"] [role="option"][aria-selected="true"],
+    [data-testid="stMultiSelectDropdown"] [role="option"]:hover,
+    [data-testid="stMultiSelectDropdown"] [role="option"][aria-selected="true"] {{
+        background:#F0EBFC !important; color:#111111 !important;
+    }}
+    /* Streamlit wraps password fields and their eye toggle in a dark root. */
+    [data-testid="stTextInputRootElement"] {{
+        background:#FFFFFF !important; border:1px solid #D1D5DB !important;
+        border-radius:9px !important; box-shadow:none !important;
+    }}
+    [data-testid="stTextInputRootElement"] input {{
+        background:#FFFFFF !important; color:#111111 !important;
+        -webkit-text-fill-color:#111111 !important;
+    }}
+    [data-testid="stTextInputRootElement"] button[aria-label="Show password"],
+    [data-testid="stTextInputRootElement"] button[aria-label="Hide password"] {{
+        min-width:36px !important; max-width:36px !important;
+        background:#F0EBFC !important; color:#7650D8 !important;
+        border:0 !important; border-left:1px solid #D1D5DB !important;
+        border-radius:0 8px 8px 0 !important; box-shadow:none !important;
+    }}
+    [data-testid="stTextInputRootElement"] button[aria-label="Show password"]:hover,
+    [data-testid="stTextInputRootElement"] button[aria-label="Hide password"]:hover {{
+        background:#E4D9FA !important; color:#6540C2 !important;
+    }}
+    [data-testid="stTextInputRootElement"] button[aria-label="Show password"] svg,
+    [data-testid="stTextInputRootElement"] button[aria-label="Hide password"] svg {{
+        color:#7650D8 !important; fill:#7650D8 !important;
+    }}
+    [data-testid="stSidebar"] {{
+        position:fixed !important;
+        left:0 !important;
+        right:auto !important;
+        top:0 !important;
+        bottom:0 !important;
+        width:256px !important;
+        min-width:256px !important;
+        height:100vh !important;
+        order:1;
+        background:#FCFAFF !important;
+        border-left:0 !important;
+        border-right:1px solid #E5E7EB !important;
+        z-index:100 !important;
+    }}
+    [data-testid="stSidebar"] > div:first-child {{ background:#FCFAFF !important; }}
+    [data-testid="stAppViewContainer"] > .main,
+    [data-testid="stAppViewContainer"] [data-testid="stMain"] {{
+        margin-left:256px !important;
+        width:calc(100% - 256px) !important;
+        max-width:calc(100% - 256px) !important;
+        order:2;
+    }}
+    /* Streamlit 1.50 wraps stMain in an extra div, so the sidebar offset
+       must use a descendant selector; drop the offset while collapsed. */
+    [data-testid="stAppViewContainer"]:has([data-testid="stSidebar"][aria-expanded="false"]) [data-testid="stMain"] {{
+        margin-left:0 !important;
+        width:100% !important;
+        max-width:100% !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stButton"] button {{
+        justify-content:flex-start; text-align:left; width:100%; max-width:none; min-height:42px;
+        margin:2px 0; background:transparent !important; color:#111111 !important;
+        border:1px solid transparent !important; box-shadow:none !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stButton"] button:hover {{ background:#F3F5F7 !important; border-color:#E5E7EB !important; }}
+    [data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"] {{
+        background:#F0EBFC !important; border-color:#D9CEF6 !important;
+        box-shadow:inset 3px 0 #7650D8 !important; font-weight:650;
+    }}
+    /* Nav icons: Material Symbols rendered by st.button(icon=...). Tint them
+       with the brand accent so they match the app palette instead of the
+       default gray/black text color. */
+    [data-testid="stSidebar"] [data-testid="stButton"] button [data-testid="stIconMaterial"] {{
+        color:#7650D8 !important; font-size:18px; vertical-align:-3px;
+    }}
+    [data-testid="stSidebar"] [data-testid="stButton"] button:hover [data-testid="stIconMaterial"] {{
+        color:#6540C2 !important;
+    }}
+    [data-testid="stButton"] button[data-testid="stBaseButton-primary"], [data-testid="stFormSubmitButton"] button {{
+        background:#7650D8 !important; color:#111111 !important; border-color:#7650D8 !important; box-shadow:none !important;
+    }}
+    [data-testid="stButton"] button[kind="secondary"] {{ color:#111111 !important; background:#FFFFFF !important; border-color:#E5E7EB !important; }}
+    [data-testid="stDownloadButton"] button {{
+        background:linear-gradient(135deg, #7650D8, #3478E5) !important;
+        color:#FFFFFF !important; border:1px solid #7650D8 !important;
+        box-shadow:0 3px 10px rgba(118,80,216,.2) !important;
+    }}
+    [data-testid="stDownloadButton"] button:hover {{
+        background:#6540C2 !important; border-color:#6540C2 !important;
+    }}
+    [data-testid="stDownloadButton"] button :is(span, svg) {{
+        color:#FFFFFF !important; fill:#FFFFFF !important;
+    }}
+    [data-testid="stAudioInput"] {{
+        border:1px solid #D1D5DB !important;
+        border-radius:12px !important;
+        background:#F8FAFC !important;
+    }}
+    [data-testid="stAudioInput"] button {{
+        background:#E8E4F3 !important;
+        color:#2F2852 !important;
+        border:1px solid #C8BEDF !important;
+        box-shadow:none !important;
+    }}
+    [data-testid="stAudioInput"] button:hover {{
+        background:#DCD5EF !important;
+        border-color:#7650D8 !important;
+    }}
+    [data-testid="stFileUploaderDropzone"],
+    [data-testid="stFileUploaderDropzone"] section,
+    [data-testid="stFileUploaderDropzone"] > div,
+    [data-testid="stFileUploaderDropzone"] [data-testid="stMarkdownContainer"] {{
+        background:#F8FAFC !important; color:#111111 !important;
+    }}
+    [data-testid="stFileUploaderDropzone"] {{
+        border:1px dashed #C4B5FD !important; border-radius:12px !important;
+    }}
+    [data-testid="stFileUploaderDropzone"] button {{
+        background:#FFFFFF !important; color:#6540C2 !important;
+        border:1px solid #D9CEF6 !important; border-radius:8px !important;
+    }}
+    [data-testid="stHorizontalBlock"]:has(.acp-workspace-panel-marker) {{
+        gap:1rem; align-items:flex-start;
+    }}
+    div[data-testid="stColumn"]:has(.acp-workspace-panel-marker) {{
+        background:#FFFFFF; border:1px solid #E5E7EB; border-radius:16px;
+        padding:1rem; box-shadow:0 2px 10px rgba(17,17,17,.04);
+    }}
+    @media (max-width: 900px) {{
+        div[data-testid="stColumn"]:has(.acp-workspace-panel-marker) {{
+            padding:0.75rem;
+        }}
+    }}
+    .block-container {{ max-width:1600px; padding:1.5rem 2rem 3rem !important; }}
+    .acp-sidebar-brand {{ display:flex; align-items:center; gap:12px; padding:8px 4px 24px; color:#111111; font-size:14px; line-height:1.25; }}
+    .acp-sidebar-brand strong, .acp-sidebar-user strong {{ display:block; font-size:13px; }}
+    .acp-sidebar-brand small, .acp-sidebar-user small {{ display:block; color:#333333; font-size:11px; }}
+    .acp-brand-mark {{ display:grid; place-items:center; width:34px; height:34px; border-radius:11px; background:#F0EBFC; color:#7650D8 !important; font-size:18px; }}
+    .acp-sidebar-caption {{ margin:8px 8px 10px; color:#333333; font-size:10px; font-weight:700; letter-spacing:.09em; }}
+    .acp-sidebar-spacer {{ height:20px; }}
+    .acp-sidebar-user, .acp-topbar-profile {{ display:flex; align-items:center; gap:10px; min-width:0; color:#111111; }}
+    .acp-user-avatar {{ display:grid; place-items:center; flex:0 0 34px; height:34px; border-radius:50%; background:#EAF1FD; color:#3478E5 !important; font-weight:700; }}
+    .acp-topbar-profile {{ justify-content:flex-end; padding:4px 0; }}
+    [data-testid="stHorizontalBlock"]:has(.acp-topbar-marker) {{
+        align-items:center; background:#FFFFFF; border:1px solid #E5E7EB;
+        border-radius:14px; box-shadow:0 2px 8px rgba(17,17,17,.04);
+        padding:10px 16px; margin-bottom:18px;
+    }}
+    .acp-topbar-profile strong {{ display:block; font-size:12px; }}
+    .acp-topbar-profile small {{ display:block; font-size:10px; color:#333333; }}
+    .acp-topbar-title span {{ display:block; font-size:10px; letter-spacing:.08em; color:#333333; }}
+    .acp-topbar-title strong {{ display:block; font-size:18px; color:#111111; }}
+    [data-testid="stHorizontalBlock"]:has(.acp-auth-marker) > div[data-testid="stColumn"]:first-child,
+    [data-testid="stHorizontalBlock"]:has(.acp-auth-marker) > div[data-testid="stColumn"]:nth-child(2) {{
+        background:#FFFFFF !important; color:#111111 !important; border-color:#E5E7EB !important;
+    }}
+    [data-testid="stHorizontalBlock"]:has(.acp-auth-marker) > div[data-testid="stColumn"]:first-child {{
+        background:
+          radial-gradient(circle at 82% 18%, rgba(167,139,250,.32) 0 70px, transparent 72px),
+          radial-gradient(circle at 16% 78%, rgba(52,120,229,.13) 0 95px, transparent 98px),
+          linear-gradient(145deg, #F5F0FF 0%, #EEE9FB 55%, #EAF1FD 100%) !important;
+    }}
+    [data-testid="stHorizontalBlock"]:has(.acp-auth-marker) {{ border-radius:16px; overflow:hidden; }}
+    [data-testid="stForm"] {{ margin:0; }}
+    .acp-page-header {{ display:flex; justify-content:space-between; align-items:center; gap:16px; margin:14px 0 22px; }}
+    .acp-page-title, .acp-page-header h1 {{ color:#111111 !important; }}
+    .acp-card, [data-testid="stVerticalBlockBorderWrapper"] {{ border-radius:14px; border-color:#E5E7EB; box-shadow:0 2px 8px rgba(17,17,17,.04); }}
+    [data-testid="stDataFrame"], [data-testid="stTable"] {{ max-width:100%; overflow-x:auto; }}
+    [data-testid="stHorizontalBlock"] {{ min-width:0; }}
+    @media (max-width:900px) {{ .block-container {{ padding:1.1rem 1.25rem 2rem !important; }} .acp-topbar-title strong {{ font-size:16px; }} }}
+    @media (max-width:640px) {{
+        header[data-testid="stHeader"] {{ height:44px !important; min-height:44px !important; max-height:44px !important; background:transparent !important; }}
+        header[data-testid="stHeader"] [data-testid="stMainMenuButton"] {{ display:none !important; }}
+        .block-container {{ padding:.6rem .85rem 1.5rem !important; }}
+        [data-testid="stHorizontalBlock"]:has(.acp-topbar-marker) {{ padding:8px; gap:6px; }}
+        .acp-topbar-profile {{ display:none; }}
+        [data-testid="stHorizontalBlock"] {{ flex-wrap:wrap; }}
+        [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {{ min-width:min(100%, 240px); }}
+        .acp-page-header {{ align-items:flex-start; }}
+        [data-testid="stDataFrame"], [data-testid="stTable"] {{ font-size:.85rem; }}
+    }}
+    /* Some page modules use inline-muted text; keep the stated ink rule global. */
+    [data-testid="stApp"] * {{ color:#111111 !important; }}
+    .acp-brand-mark {{ color:#7650D8 !important; }}
     </style>
     """

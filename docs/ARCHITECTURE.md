@@ -130,6 +130,21 @@ scripts/            # Utility scripts
 | `design_tokens.py` | Design system tokens (colors, typography, spacing, CSS). |
 | `pages/` | Page renderers: welcome (auth), teacher_dashboard, course_management, assignments_evaluations, students_analytics, student_dashboard, my_learning, student_submissions, ai_workspace, admin_dashboard, admin_users, admin_courses, admin_system. |
 
+### 3.10 Image understanding (`src/image_processing/`)
+
+`OCRProcessor` retains full-page and supplemental OCR passes, then enlarges
+detected diagram panels for a focused text pass. OCR words and text regions keep
+pixel and normalized coordinates. Panel boundaries and visible arrowheads are
+measured from image pixels; labels remain linked to OCR evidence, and uncertain
+text is not silently promoted to fact.
+
+The installed Moondream model is used for a short caption rather than treated as
+a structured-JSON generator. Raw model output and Ollama completion metadata are
+retained; malformed model structures do not become component or relationship
+claims. The image chunk also includes a sourced academic explanation, learning
+points, discussion questions, and evidence-bounded follow-up context for the
+existing retrieval/chat workflow. No image-specific database schema is needed.
+
 ---
 
 ## 4. Dependency Map

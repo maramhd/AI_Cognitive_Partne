@@ -36,31 +36,41 @@ ALLOWED_EXTENSIONS: Set[str] = {
     ".jpg",
     ".jpeg",
     ".webp",
+    ".bmp",
+    ".tiff",
     ".mp4",
     ".m4v",
     ".mov",
     ".avi",
     ".mkv",
+    ".mpeg",
+    ".mpg",
     ".mp3",
     ".wav",
     ".m4a",
     ".ogg",
     ".aac",
     ".webm",
+    ".flac",
+    ".opus",
+    ".wma",
 }
 
 # Maximum file size (bytes) - default 50 MB for documents
 DEFAULT_MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
 
 # Maximum video file size (bytes) - 100 MB for teacher video uploads
-DEFAULT_MAX_VIDEO_SIZE = 100 * 1024 * 1024  # 100 MB
+DEFAULT_MAX_VIDEO_SIZE = 150 * 1024 * 1024  # 150 MB
 
 # Maximum audio file size (bytes) - 50 MB for audio recordings
 DEFAULT_MAX_AUDIO_SIZE = 50 * 1024 * 1024  # 50 MB
 
-VIDEO_EXTENSIONS: Set[str] = {".mp4", ".m4v", ".mov", ".avi", ".mkv"}
+VIDEO_EXTENSIONS: Set[str] = {".mp4", ".m4v", ".mov", ".avi", ".mkv", ".mpeg", ".mpg"}
 
-AUDIO_EXTENSIONS: Set[str] = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm"}
+AUDIO_EXTENSIONS: Set[str] = {
+    ".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm",
+    ".flac", ".opus", ".wma",
+}
 
 MEDIA_EXTENSIONS: Set[str] = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 

@@ -1,29 +1,28 @@
-import streamlit as st
 import os
 import logging
 import uuid
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
-
 PROJECT_ROOT = Path(__file__).resolve().parent
-project_hf_cache = Path(
-    os.getenv("HF_HOME", str(PROJECT_ROOT / "cache" / "huggingface"))
-)
-if not project_hf_cache.is_absolute():
-    project_hf_cache = PROJECT_ROOT / project_hf_cache
-os.environ["HF_HOME"] = str(project_hf_cache.resolve())
-os.environ.setdefault("HF_HUB_CACHE", str(project_hf_cache.resolve() / "hub"))
+load_dotenv(PROJECT_ROOT / ".env")
+
+from src.core.config import configure_project_runtime_paths
+
+project_runtime_paths = configure_project_runtime_paths(PROJECT_ROOT)
+project_temp_dir = project_runtime_paths["TEMP_DIR"]
+for temp_variable in ("TEMP", "TMP", "TMPDIR"):
+    os.environ[temp_variable] = str(project_temp_dir)
+
+import tempfile
+
+tempfile.tempdir = str(project_temp_dir)
+
+import streamlit as st
+
 os.environ.setdefault("WHISPER_MODEL_SIZE", "tiny")
 os.environ.setdefault("WHISPER_CPU_THREADS", "1")
 os.environ.setdefault("WHISPER_COMPUTE_TYPE", "int8")
-
-# Use the project-local Ollama model directory by default.
-import os
-if not os.getenv("OLLAMA_MODELS"):
-    _ollama_models_dir = str(PROJECT_ROOT / "models" / "ollama")
-    os.environ["OLLAMA_MODELS"] = _ollama_models_dir
 
 # Centralized configuration and logging
 from src.core.config import (
@@ -72,7 +71,7 @@ logger.info("Configuration loaded: %s", config_summary())
 st.set_page_config(
     page_title="AI Cognitive Partner V2",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
 # Design system (light theme)
@@ -85,26 +84,17 @@ inject_design_system()
 # ---------------------------------------------------------------------------
 
 def get_active_db_path() -> str:
-    """Return the active SQLite database path based on demo mode."""
-    if st.session_state.get("acp_demo_mode", False):
-        from demo_db_manager import DEMO_DB_PATH
-        return str(DEMO_DB_PATH)
+    """Return the single primary SQLite database path."""
     return str(DATA_DIR / "local_memory.db")
 
 
 def get_active_faiss_path() -> str:
-    """Return the active FAISS index path based on demo mode."""
-    if st.session_state.get("acp_demo_mode", False):
-        from demo_db_manager import DEMO_FAISS_PATH
-        return str(DEMO_FAISS_PATH)
+    """Return the FAISS index paired with the primary database."""
     return str(DATA_DIR / "faiss_index.bin")
 
 
 def get_active_data_dir() -> str:
-    """Return the active data directory based on demo mode."""
-    if st.session_state.get("acp_demo_mode", False):
-        from demo_db_manager import DEMO_DATA_DIR
-        return str(DEMO_DATA_DIR)
+    """Return the one primary data directory."""
     return str(DATA_DIR)
 
 
@@ -154,6 +144,11 @@ def _ensure_core_tables(db_path: str) -> None:
                 status TEXT NOT NULL DEFAULT 'draft',
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (course_id) REFERENCES courses(course_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS assignment_concept_links (
+                assignment_id TEXT PRIMARY KEY,
+                concept_id TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS assignment_attachments (
@@ -284,6 +279,13 @@ def init_session_state():
         st.session_state.current_video = None
     if "workspace_id" not in st.session_state:
         st.session_state.workspace_id = str(uuid.uuid4())[:8]
+    # Persist auth user across reruns - critical for maintaining login state
+    # Uses the same key format as navigation.py: KEY_AUTH_USER = "auth_user"
+    if "auth_user" not in st.session_state:
+        st.session_state["auth_user"] = {}
+    # Persist role across reruns
+    if "user_role" not in st.session_state:
+        st.session_state.user_role = ""
 
 
 # ---------------------------------------------------------------------------
@@ -469,10 +471,12 @@ def _render_page(page: str) -> None:
         welcome,
         teacher_dashboard,
         course_management,
+        lesson_generator,
         assignments_evaluations,
         students_analytics,
         student_diagnostic_report,
         student_dashboard,
+        student_learning_dashboard,
         my_learning,
         student_submissions,
         ai_workspace,
@@ -480,16 +484,19 @@ def _render_page(page: str) -> None:
         admin_users,
         admin_courses,
         admin_system,
+        profile_settings,
     )
 
     registry = {
         "welcome": welcome.render,
         "teacher_dashboard": teacher_dashboard.render,
         "course_management": course_management.render,
+        "lesson_generator": lesson_generator.render,
         "assignments_evaluations": assignments_evaluations.render,
         "students_analytics": students_analytics.render,
         "student_diagnostic_report": student_diagnostic_report.render,
         "student_dashboard": student_dashboard.render,
+        "student_learning_dashboard": student_learning_dashboard.render,
         "my_learning": my_learning.render,
         "student_submissions": student_submissions.render,
         "ai_workspace": ai_workspace.render,
@@ -497,6 +504,7 @@ def _render_page(page: str) -> None:
         "admin_users": admin_users.render,
         "admin_courses": admin_courses.render,
         "admin_system": admin_system.render,
+        "profile_settings": profile_settings.render,
     }
     renderer = registry.get(page, welcome.render)
     if page == "ai_workspace":
@@ -505,7 +513,7 @@ def _render_page(page: str) -> None:
             process_files_fn=process_uploaded_files,
             remove_source_fn=remove_source,
         )
-    elif page in {"course_management", "my_learning", "admin_courses", "admin_system"}:
+    elif page in {"course_management", "lesson_generator", "my_learning", "admin_courses", "admin_system"}:
         renderer(pipeline=st.session_state.get("pipeline"))
     else:
         renderer()
@@ -542,7 +550,7 @@ def main():
         navigate(page)
 
     # Lazy-initialize the backend pipeline only when entering pages that need it.
-    if page in {"ai_workspace", "course_management", "my_learning", "admin_courses"}:
+    if page in {"ai_workspace", "course_management", "lesson_generator", "my_learning", "admin_courses"}:
         initialize_pipeline()
 
     # Role shell (topbar + sidebar + content)

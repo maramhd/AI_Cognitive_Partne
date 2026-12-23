@@ -14,6 +14,8 @@ Students only ever see their own submissions. Production data and FAISS are
 never touched - submissions are stored in a dedicated, isolated directory.
 """
 
+import html
+
 import streamlit as st
 from pathlib import Path
 from typing import Optional
@@ -52,14 +54,16 @@ def _get_db_path() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_DB_PATH
         return str(DEMO_DB_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    from src.core.config import production_db_path
+    return production_db_path()
 
 
 def _get_data_dir() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_DATA_DIR
         return str(DEMO_DATA_DIR)
-    return str(Path(__file__).resolve().parents[2] / "data")
+    from src.core.config import data_dir
+    return str(data_dir())
 
 
 def _get_service() -> AssignmentService:
@@ -194,31 +198,54 @@ def render() -> None:
                 status = latest["status"] if latest else "not_submitted"
 
                 with card(borderless=True, padded_lg=False):
-                    top = st.columns([3, 1])
-                    with top[0]:
+                    # One consistent card layout: title, status, then a single
+                    # line of metadata and a single row of aligned actions.
+                    title_col, status_col = st.columns([4, 1])
+                    with title_col:
                         st.markdown(
-                            f"<div style='font-weight:600;font-size:1rem;color:var(--acp-text);'>{asg['title']}</div>",
+                            f"<div style='font-weight:600;font-size:1rem;color:var(--acp-text);'>{html.escape(str(asg['title']))}</div>",
                             unsafe_allow_html=True,
                         )
-                        caption(f"Deadline: {asg['deadline'][:10] if asg.get('deadline') else 'None'}")
-                    with top[1]:
-                        badge(_status_label(status), variant="secondary")
+                    with status_col:
+                        status_variant = (
+                            "success" if status == "submitted" else "outline"
+                        )
+                        badge(_status_label(status), variant=status_variant)
 
+                    caption(f"Course: {course['title']}")
+                    deadline = (
+                        str(asg["deadline"])[:10]
+                        if asg.get("deadline") else "None"
+                    )
+                    caption(f"Deadline: {deadline}")
                     if asg.get("description"):
-                        caption(asg["description"][:200] + ("..." if len(asg["description"]) > 200 else ""))
+                        description = str(asg["description"])
+                        caption(
+                            description[:200] + ("..." if len(description) > 200 else "")
+                        )
 
-                    cols = st.columns(3)
-                    with cols[0]:
-                        if button("View Details", key=f"ss_view_{aid}", variant="secondary", full_width=True):
+                    st.markdown(
+                        "<div style='height:0.35rem;'></div>", unsafe_allow_html=True
+                    )
+                    view_col, download_col, submit_col = st.columns([1, 1, 1])
+                    with view_col:
+                        if button(
+                            "View Details",
+                            key=f"ss_view_{aid}",
+                            variant="secondary",
+                            full_width=True,
+                        ):
                             _record_activity(
                                 student_id, course["course_id"], "assignment_view",
                                 {"assignment_id": aid},
                             )
                             st.session_state["ss_view_assignment"] = aid
                             st.rerun()
-                    with cols[1]:
+                    with download_col:
                         if latest and latest.get("filename"):
-                            file_result = service.get_submission_file(latest["submission_id"])
+                            file_result = service.get_submission_file(
+                                latest["submission_id"]
+                            )
                             if file_result:
                                 fname, content = file_result
                                 st.download_button(
@@ -229,8 +256,13 @@ def render() -> None:
                                     type="secondary",
                                     use_container_width=True,
                                 )
-                    with cols[2]:
-                        if not latest and button("Submit", key=f"ss_submit_{aid}", variant="primary", full_width=True):
+                    with submit_col:
+                        if not latest and button(
+                            "Submit",
+                            key=f"ss_submit_{aid}",
+                            variant="primary",
+                            full_width=True,
+                        ):
                             st.session_state["ss_view_assignment"] = aid
                             st.rerun()
                 divider()
@@ -382,12 +414,18 @@ def _render_submission_form(
     """Render the file upload submission form for an assignment."""
     subheading("Submit File")
     caption(
-        "Supported file types: PDF, TXT, MD, DOCX. Maximum file size: 50 MB."
+        "Supported file types: PDF, Word, PowerPoint, Excel, CSV, TXT, MD, "
+        "images, and media. Maximum file size: 50 MB."
     )
 
     uploaded = st.file_uploader(
         "Choose a file",
-        type=["pdf", "txt", "md", "docx"],
+        type=[
+            "pdf", "txt", "md", "docx", "pptx", "xlsx", "csv",
+            "png", "jpg", "jpeg", "webp", "bmp", "tiff",
+            "mp4", "m4v", "mov", "avi", "mkv", "mpeg", "mpg",
+            "mp3", "wav", "m4a", "ogg", "aac", "webm", "flac", "opus", "wma",
+        ],
         key=f"ss_uploader_{assignment['assignment_id']}",
         help="Upload your assignment file. The file will be validated before submission.",
     )

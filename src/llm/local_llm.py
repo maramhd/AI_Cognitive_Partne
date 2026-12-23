@@ -10,6 +10,7 @@ is available; it returns honest errors and continues to work for document
 processing, embedding, and retrieval.
 """
 
+import io
 import json
 import logging
 import os
@@ -29,6 +30,25 @@ OLLAMA_REQUEST_TIMEOUT = int(os.getenv("OLLAMA_REQUEST_TIMEOUT", "120"))
 MAX_CONCURRENT_REQUESTS = int(os.getenv("LOCAL_LLM_CONCURRENT_REQUESTS", "1"))
 DEFAULT_MAX_TOKENS = int(os.getenv("LOCAL_LLM_MAX_TOKENS", "2048"))
 DEFAULT_TEMPERATURE = float(os.getenv("LOCAL_LLM_TEMPERATURE", "0.1"))
+MAX_VISION_IMAGE_DIMENSION = 2048
+VISION_MODEL_FAMILIES = (
+    "moondream",
+    "llava",
+    "bakllava",
+    "qwen2.5vl",
+    "qwen2.5-vl",
+    "minicpm-v",
+    "gemma3",
+    "llama3.2-vision",
+)
+
+
+def _vision_model_base(model_name: str) -> str:
+    return model_name.split(":", 1)[0].strip().casefold()
+
+
+def _is_vision_model(model_name: str) -> bool:
+    return _vision_model_base(model_name) in VISION_MODEL_FAMILIES
 
 # Models that are small enough for 8 GB RAM
 SUITABLE_MODELS = ["qwen3:1.7b", "qwen2.5:0.5b", "llama3.2:1b", "gemma3:1b"]
@@ -46,6 +66,7 @@ class LLMResponse:
     finish_reason: str = "completed"
     error: Optional[str] = None
     backend: str = ""
+    model_digest: Optional[str] = None
 
     @property
     def success(self) -> bool:
@@ -95,6 +116,19 @@ class OllamaBackend:
             logger.debug(f"Ollama list_models failed: {e}")
             return []
 
+    def get_model_digest(self, model: str) -> Optional[str]:
+        """Return the installed Ollama digest for a model tag when available."""
+        try:
+            req = urllib.request.Request(f"{self.host}/api/tags")
+            with urllib.request.urlopen(req, timeout=min(self.timeout, 5)) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for entry in data.get("models", []):
+                if entry.get("name") == model:
+                    return entry.get("digest")
+        except Exception as exc:
+            logger.debug("Ollama model digest lookup failed for %s: %s", model, exc)
+        return None
+
     def model_available(self, model: Optional[str] = None) -> bool:
         """Check if a specific model is pulled in Ollama."""
         target = model or self.model
@@ -119,6 +153,19 @@ class OllamaBackend:
         text = str(exc)
         lowered = text.lower()
         status = getattr(exc, "code", None)
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()
+            except (OSError, ValueError):
+                body = ""
+            detail = f" Ollama response: {body[:600]}" if body else ""
+            if status in (500, 503):
+                return (
+                    f"Ollama returned HTTP {status}.{detail} "
+                    "Check that the selected model supports vision and that "
+                    "the image fits available memory; then retry."
+                )
+            return f"Ollama returned HTTP {status}.{detail}"
         if status in (500, 503) or "internal server error" in lowered or "http error 500" in lowered:
             return (
                 "The local AI service returned a temporary error (HTTP 500/503). "
@@ -144,7 +191,12 @@ class OllamaBackend:
             )
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                    return json.loads(response.read().decode("utf-8"))
+                    result = json.loads(response.read().decode("utf-8"))
+                    if not isinstance(result, dict):
+                        raise ValueError(
+                            "Ollama returned a JSON response that was not an object."
+                        )
+                    return result
             except urllib.error.HTTPError as exc:
                 last_exc = exc
                 if exc.code in (500, 503) and attempt < attempts - 1:
@@ -667,6 +719,7 @@ class LocalLLM:
         temperature: Optional[float] = None,
         system_prompt: Optional[str] = None,
         vision_model: Optional[str] = None,
+        additional_image_paths: Optional[list[str]] = None,
     ) -> LLMResponse:
         """Generate a description/analysis of an image using a vision model.
 
@@ -680,6 +733,7 @@ class LocalLLM:
             temperature: Generation temperature.
             system_prompt: Optional system prompt.
             vision_model: Vision model name (default: moondream).
+            additional_image_paths: Optional supplementary crops for the image.
 
         Returns:
             LLMResponse with the vision model's output.
@@ -691,6 +745,7 @@ class LocalLLM:
         temperature = temperature if temperature is not None else DEFAULT_TEMPERATURE
         vm = vision_model or self.resolve_vision_model()
         start = time.time()
+        image_paths = [image_path] + list(additional_image_paths or [])
 
         if not self.ollama.is_running():
             return LLMResponse(
@@ -703,7 +758,7 @@ class LocalLLM:
         # Check if vision model is available
         installed = self.ollama.list_models()
         model_available = any(
-            vm in name or name.startswith(vm + ":")
+            _vision_model_base(vm) == _vision_model_base(name)
             for name in installed
         )
         if not model_available:
@@ -714,29 +769,48 @@ class LocalLLM:
                 backend="ollama",
             )
 
-        if not os.path.isfile(image_path):
-            return LLMResponse(
-                content="",
-                model=vm,
-                error=f"Image file not found: {image_path}",
-                backend="ollama",
-            )
+        images_b64 = []
+        for path in image_paths:
+            if not os.path.isfile(path):
+                return LLMResponse(
+                    content="",
+                    model=vm,
+                    error=f"Image file not found: {path}",
+                    backend="ollama",
+                )
+            try:
+                from PIL import Image, ImageOps
 
-        try:
-            with open(image_path, "rb") as f:
-                image_b64 = base64.b64encode(f.read()).decode("utf-8")
-        except Exception as e:
-            return LLMResponse(
-                content="",
-                model=vm,
-                error=f"Failed to read image: {e}",
-                backend="ollama",
-            )
+                with Image.open(path) as source:
+                    source.load()
+                    image = ImageOps.exif_transpose(source)
+                    image.thumbnail(
+                        (MAX_VISION_IMAGE_DIMENSION, MAX_VISION_IMAGE_DIMENSION),
+                        getattr(Image, "Resampling", Image).LANCZOS,
+                    )
+                    if "A" in image.getbands():
+                        rgba = image.convert("RGBA")
+                        rgb = Image.new("RGB", rgba.size, "white")
+                        rgb.paste(rgba, mask=rgba.getchannel("A"))
+                    else:
+                        rgb = image.convert("RGB")
+                    encoded = io.BytesIO()
+                    rgb.save(encoded, format="PNG", optimize=True)
+                    images_b64.append(
+                        base64.b64encode(encoded.getvalue()).decode("ascii")
+                    )
+            except Exception as e:
+                return LLMResponse(
+                    content="",
+                    model=vm,
+                    error=f"Failed to decode or prepare vision image {path}: {e}",
+                    backend="ollama",
+                )
 
         payload = {
             "model": vm,
             "prompt": prompt,
-            "images": [image_b64],
+            "images": images_b64,
             "stream": False,
             "options": {
                 "num_predict": max_tokens,
@@ -747,29 +821,50 @@ class LocalLLM:
             payload["system"] = system_prompt
 
         try:
+            model_digest = self.ollama.get_model_digest(vm)
             result = self.ollama._post("/api/generate", payload)
 
+            server_error = result.get("error")
+            if server_error:
+                latency = round(time.time() - start, 3)
+                return LLMResponse(
+                    content="",
+                    model=vm,
+                    error=f"Ollama vision request failed: {server_error}",
+                    backend="ollama-vision",
+                    latency_seconds=latency,
+                    model_digest=model_digest,
+                )
             content = result.get("response", "")
+            prompt_tokens = result.get("prompt_eval_count", 0) or 0
+            completion_tokens = result.get("eval_count", 0) or 0
+            finish_reason = result.get("done_reason", "completed") or "completed"
             latency = round(time.time() - start, 3)
 
-            if not content.strip():
+            if not isinstance(content, str) or not content.strip():
                 return LLMResponse(
                     content="",
                     model=vm,
                     error="Vision model returned an empty response.",
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=prompt_tokens + completion_tokens,
                     backend="ollama-vision",
                     latency_seconds=latency,
+                    finish_reason=finish_reason,
+                    model_digest=model_digest,
                 )
 
             return LLMResponse(
                 content=content.strip(),
                 model=vm,
-                prompt_tokens=result.get("prompt_eval_count", 0),
-                completion_tokens=result.get("eval_count", 0),
-                total_tokens=result.get("prompt_eval_count", 0) + result.get("eval_count", 0),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
                 latency_seconds=latency,
-                finish_reason=result.get("done_reason", "completed"),
+                finish_reason=finish_reason,
                 backend="ollama-vision",
+                model_digest=model_digest,
             )
 
         except urllib.error.URLError as e:
@@ -797,12 +892,9 @@ class LocalLLM:
         if not self.ollama.is_running():
             return "moondream"
         installed = self.ollama.list_models()
-        vision_models = ("moondream", "llava", "bakllava", "qwen2.5vl", "qwen2.5-vl", "minicpm-v", "gemma3", "llama3.2-vision")
         for name in installed:
-            lower = name.lower()
-            for vm in vision_models:
-                if vm in lower:
-                    return name
+            if _is_vision_model(name):
+                return name
         return "moondream"
 
     def is_vision_available(self) -> bool:
@@ -810,11 +902,7 @@ class LocalLLM:
         if not self.ollama.is_running():
             return False
         installed = self.ollama.list_models()
-        vision_models = {"moondream", "llava", "bakllava", "qwen2.5vl", "qwen2.5-vl", "minicpm-v", "gemma3", "llama3.2-vision"}
-        return any(
-            any(vm in name.lower() for vm in vision_models)
-            for name in installed
-        )
+        return any(_is_vision_model(name) for name in installed)
 
     def unload(self) -> None:
         """Unload the transformers model to free memory (Ollama is managed externally)."""

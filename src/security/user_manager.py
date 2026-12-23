@@ -180,6 +180,55 @@ def reset_password(db_path, uid, new_password):
     finally:
         conn.close()
 
+
+def update_own_profile(db_path, uid, display_name):
+    """Update only the authenticated user's display name."""
+    name = str(display_name or "").strip()
+    if not name or len(name) > 120:
+        raise ValueError("Display name must contain 1–120 characters.")
+    return update_user(db_path, uid, display_name=name)
+
+
+def change_own_password(db_path, uid, current_password, new_password):
+    """Change a user's password after verifying the current hash."""
+    if not current_password or not new_password:
+        raise ValueError("Enter the current and new passwords.")
+    if (
+        len(new_password) < 8
+        or not any(c.isupper() for c in new_password)
+        or not any(c.islower() for c in new_password)
+        or not any(c.isdigit() for c in new_password)
+    ):
+        raise ValueError(
+            "New password must be at least 8 characters and include uppercase, lowercase, and a digit."
+        )
+    conn = _conn(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT password_hash FROM users WHERE id = ? AND status = 'active'",
+            (uid,),
+        ).fetchone()
+        if not row:
+            raise ValueError("Active user account not found.")
+        try:
+            valid = _verify(current_password, row["password_hash"])
+        except (ValueError, TypeError):
+            valid = False
+        if not valid:
+            raise ValueError("Current password is incorrect.")
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (_hash(new_password), uid),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 def enroll_student(db_path, user_id, course_id):
     conn = _conn(db_path)
     try:

@@ -1,206 +1,257 @@
-"""Shared layout shell for the AI Cognitive Partner Platform.
-
-Provides a fixed, glassmorphism top navigation bar used by every
-role-based screen. Presentation only; page content is rendered by the
-page modules.
-
-Design:
-- Fixed top navbar with glassmorphism (backdrop blur, semi-transparent)
-- No sidebar — navigation lives entirely in the top bar
-- Page content receives padding-top so the fixed navbar never covers it
-- Responsive: collapses to a hamburger menu on narrow viewports
-"""
+"""Shared responsive dashboard shell for the AI Cognitive Partner."""
 
 import html
 from typing import Callable, Optional
 
 import streamlit as st
 
-from ui.components import (
-    inject_design_system,
-    page_close,
-    render_toasts,
-)
+from ui.components import inject_design_system, page_close, render_toasts
 from ui.navigation import (
+    ROLE_LABELS,
+    clear_user,
+    current_auth_user,
     current_page,
     current_role,
     current_user,
-    current_auth_user,
-    is_authenticated,
     nav_for_role,
     navigate,
-    is_demo_mode,
-    clear_user,
-    ROLE_LABELS,
 )
 
+# Sidebar nav icons as Material Symbols names (rendered via st.button's
+# ``icon=`` argument). Material glyphs are monochrome and inherit/take the
+# design-system color, unlike Unicode box-drawing glyphs which some browsers
+# draw as colored emoji.
+_NAV_ICONS = {
+    "teacher_dashboard": "dashboard",
+    "course_management": "menu_book",
+    "assignments_evaluations": "assignment",
+    "students_analytics": "groups",
+    "student_diagnostic_report": "insights",
+    "my_learning": "home",
+    "student_learning_dashboard": "dashboard",
+    "student_dashboard": "school",
+    "student_submissions": "upload_file",
+    "ai_workspace": "auto_awesome",
+    "admin_dashboard": "dashboard",
+    "admin_users": "people",
+    "admin_courses": "folder",
+    "admin_system": "settings",
+    "profile_settings": "account_circle",
+}
 
-def _display_name() -> str:
-    """Resolve the display name for the current authenticated user."""
-    user = current_user()
-    auth_user = current_auth_user()
-    return (
-        user.get("display_name")
-        or user.get("name")
-        or auth_user.get("display_name")
-        or auth_user.get("username")
-        or "User"
+
+def _name() -> str:
+    user, auth = current_user(), current_auth_user()
+    return str(
+        user.get("display_name") or user.get("name") or
+        auth.get("display_name") or auth.get("username") or "User"
     )
 
 
-def _role_label() -> str:
-    """Resolve the role label for the current authenticated user."""
-    user = current_user()
-    auth_user = current_auth_user()
-    role = user.get("role") or auth_user.get("role") or ""
-    return ROLE_LABELS.get(role, role.replace("_", " ").title())
+def _role_label(role: Optional[str]) -> str:
+    return ROLE_LABELS.get(role or "", (role or "").replace("_", " ").title())
 
 
-def navbar(user_name: str, role_label: str, role: Optional[str] = None,
-         demo: bool = False) -> None:
-    """Render the fixed two-row enterprise navigation bar.
-
-    Row 1 (utility strip): environment badge + role on the left, product
-    tagline on the right. Row 2 (primary bar): brand, role navigation and
-    the signed-in user / sign-out action.
-
-    Both rows are fixed at the top of the viewport. The primary bar is a
-    Streamlit ``columns`` block carrying a marker class; the design system
-    CSS fixes it in place. Page content accounts for the header height via
-    :func:`content_padding`.
-
-    Dynamic values (user name, role) are HTML-escaped before insertion.
-    """
-    user_name_safe = html.escape(user_name or "User")
-    role_label_safe = html.escape(role_label or "")
-    initial = html.escape((user_name or "User")[0].upper())
-    env_class = "acp-env--demo" if demo else "acp-env--prod"
-    env_label = "Demo mode" if demo else "Production"
-
-    # --- Utility strip (static HTML, fixed) ---
-    st.markdown(
-        f"""
-        <div class="acp-hdr-util">
-            <div class="acp-hdr-util__group">
-                <span class="acp-env {env_class}">{env_label}</span>
-                <span class="acp-hdr-util__role">{role_label_safe}</span>
-            </div>
-            <div class="acp-hdr-util__group">
-                <span>Academic Learning Environment</span>
-                <span class="acp-hdr-util__sep"></span>
-                <span>v2.0</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # --- Primary bar (fixed Streamlit columns block) ---
-    brand_col, nav_col, action_col = st.columns([2.4, 4.8, 1.8])
-
-    with brand_col:
-        # Marker used by the design-system CSS to fix this block in place.
-        st.markdown('<span class="acp-hdr-marker"></span>', unsafe_allow_html=True)
+def _sidebar(role: str) -> None:
+    items = nav_for_role(role)
+    active = current_page()
+    with st.sidebar:
         st.markdown(
-            """
-            <div class="acp-hdr-brand">
-                <div class="acp-hdr-logo">ACP</div>
-                <div class="acp-hdr-wordmark">
-                    <span class="acp-hdr-name">AI Cognitive Partner</span>
-                    <span class="acp-hdr-tag">Think &middot; Explore &middot; Understand</span>
-                </div>
-            </div>
-            """,
+            '<div class="acp-sidebar-brand"><span class="acp-brand-mark">✦</span>'
+            '<span><strong>AI Cognitive Partner</strong>'
+            '<small>Learning workspace</small></span></div>',
             unsafe_allow_html=True,
         )
-
-    with nav_col:
-        st.markdown('<span class="acp-hdr-nav-marker"></span>', unsafe_allow_html=True)
-        _nav_links(role)
-
-    with action_col:
-        st.markdown('<span class="acp-hdr-actions-marker"></span>', unsafe_allow_html=True)
-        user_c, signout_c = st.columns([1.1, 1.0], gap="small")
-        with user_c:
-            st.markdown(
-                f"""
-                <div class="acp-hdr-user">
-                    <div class="acp-hdr-user__text">
-                        <span class="acp-hdr-user__name">{user_name_safe}</span>
-                        <span class="acp-hdr-user__role">{role_label_safe}</span>
-                    </div>
-                    <div class="acp-hdr-avatar">{initial}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with signout_c:
-            if st.button("Sign out", key="acp_signout_top", type="secondary", use_container_width=False):
-                clear_user()
-                st.rerun()
-
-
-def _nav_links(role: Optional[str]) -> None:
-    """Render navigation links for the given role in the primary bar.
-
-    Equal-width columns keep long labels from crushing short ones into an
-    unreadable sliver; the design system trims the button chrome so the row
-    reads like inline text links.
-    """
-    items = nav_for_role(role) if role else []
-    if not items:
-        return
-    current = current_page()
-    cols = st.columns([1] * len(items), gap="small")
-    for col, item in zip(cols, items):
-        with col:
-            is_active = current == item["page"]
+        st.markdown('<div class="acp-sidebar-caption">WORKSPACE</div>', unsafe_allow_html=True)
+        for item in items:
+            icon_name = _NAV_ICONS.get(item["page"])
+            icon_arg = f":material/{icon_name}:" if icon_name else None
             if st.button(
                 item["label"],
                 key=f"nav_{item['page']}",
-                type="primary" if is_active else "secondary",
-                use_container_width=True,
-                help=item["label"],
+                type="primary" if active == item["page"] else "secondary",
+                icon=icon_arg,
+                width="stretch",
             ):
                 navigate(item["page"])
                 st.rerun()
+        st.markdown('<div class="acp-sidebar-spacer"></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="acp-sidebar-user"><span class="acp-user-avatar">'
+            f'{html.escape(_name()[:1].upper())}</span><span><strong>'
+            f'{html.escape(_name())}</strong><small>{html.escape(_role_label(role))}'
+            '</small></span></div>',
+            unsafe_allow_html=True,
+        )
+        if st.button("Sign out", key="acp_signout_sidebar", width="stretch"):
+            clear_user()
+            st.rerun()
+
+
+def _workspace_results(
+    term: str, role: str, items: list
+) -> list:
+    """Search pages, courses, materials and people from one query."""
+    import sqlite3
+
+    from src.core.config import vector_metadata_db
+    from src.security.user_manager import list_users
+
+    results = []
+    lowered = term.casefold()
+    for item in items:
+        if lowered in item["label"].casefold():
+            results.append({
+                "kind": "Page",
+                "label": item["label"],
+                "detail": "Workspace page",
+                "page": item["page"],
+            })
+
+    conn = sqlite3.connect(str(vector_metadata_db()), timeout=30)
+    try:
+        conn.row_factory = sqlite3.Row
+        courses = conn.execute(
+            "SELECT course_id, title FROM courses ORDER BY title"
+        ).fetchall()
+        materials = conn.execute(
+            """SELECT doc_id, filename, course_id, status, metadata
+               FROM documents ORDER BY filename"""
+        ).fetchall()
+    finally:
+        conn.close()
+
+    course_titles = {row["course_id"]: row["title"] or row["course_id"] for row in courses}
+    for row in courses:
+        if lowered in (row["title"] or "").casefold() or lowered in row["course_id"].casefold():
+            results.append({
+                "kind": "Course",
+                "label": row["title"] or row["course_id"],
+                "detail": row["course_id"],
+                "page": "course_management",
+                "course_id": row["course_id"],
+            })
+    for row in materials:
+        if lowered in (row["filename"] or "").casefold():
+            import json
+            try:
+                meta = json.loads(row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            results.append({
+                "kind": "Material",
+                "label": row["filename"],
+                "detail": (
+                    f"{course_titles.get(row['course_id'], row['course_id'])} "
+                    f"• {row['status']} • {meta.get('chunk_count', 0)} chunks"
+                ),
+                "page": "course_management",
+                "course_id": row["course_id"],
+            })
+
+    if role in {"teacher", "administrator"}:
+        for user in list_users(str(vector_metadata_db()), include_inactive=True):
+            name = str(user.get("display_name") or "")
+            username = str(user.get("username") or "")
+            if lowered in name.casefold() or lowered in username.casefold():
+                results.append({
+                    "kind": "Person",
+                    "label": name or username,
+                    "detail": f"{username} • {user.get('role', '')}",
+                    "page": "admin_users" if role == "administrator" else "students_analytics",
+                    "user_id": user.get("id", ""),
+                })
+    return results[:20]
+
+
+def _topbar(role: str) -> None:
+    """Compact header with a functional page finder and profile shortcut."""
+    from ui.navigation import page_title_for
+
+    items = nav_for_role(role)
+    current = current_page()
+    title = page_title_for(current)
+    left, finder, profile = st.columns([1.5, 2.4, 1.1], vertical_alignment="center")
+    with left:
+        st.markdown('<span class="acp-topbar-marker"></span>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="acp-topbar-title"><span>WORKSPACE</span><strong>'
+            f'{html.escape(title)}</strong></div>',
+            unsafe_allow_html=True,
+        )
+    with finder:
+        with st.form("acp_page_finder", border=False):
+            query = st.text_input(
+                "Search workspace",
+                placeholder="Search pages, materials, courses, people",
+                key="acp_page_finder_query",
+                label_visibility="collapsed",
+            )
+            submitted = st.form_submit_button("Search", use_container_width=False)
+        if submitted:
+            term = (query or "").strip()
+            if not term:
+                st.session_state["acp_page_finder_message"] = "Enter a name or keyword to search."
+                st.session_state.pop("acp_page_finder_results", None)
+            else:
+                found = _workspace_results(term, role or "", items)
+                st.session_state["acp_page_finder_results"] = found
+                st.session_state["acp_page_finder_message"] = (
+                    f"{len(found)} result(s) for “{term}”."
+                    if found else f"No match for “{term}”."
+                )
+        finder_message = st.session_state.get("acp_page_finder_message")
+        if finder_message:
+            st.caption(finder_message)
+        for index, result in enumerate(st.session_state.get("acp_page_finder_results") or []):
+            if st.button(
+                f"{result['kind']}: {result['label']} — {result['detail']}",
+                key=f"acp_search_result_{index}",
+                use_container_width=True,
+            ):
+                if result.get("course_id"):
+                    st.session_state["course_management_selected_course"] = result["course_id"]
+                if result.get("user_id"):
+                    st.session_state["admin_user_search"] = result["label"]
+                navigate(result["page"])
+                st.rerun()
+    with profile:
+        name = _name()
+        st.markdown(
+            f'<div class="acp-topbar-profile"><span class="acp-user-avatar">'
+            f'{html.escape(name[:1].upper())}</span><span><strong>'
+            f'{html.escape(name)}</strong><small>{html.escape(_role_label(role))}'
+            '</small></span></div>',
+            unsafe_allow_html=True,
+        )
+        if st.button("Profile", key="acp_profile_shortcut", use_container_width=True):
+            navigate("profile_settings")
+            st.rerun()
+
+
+def navbar(user_name: str, role_label: str, role: Optional[str] = None,
+           demo: bool = False) -> None:
+    """Compatibility wrapper retained for callers using the shared shell."""
+    if role:
+        _sidebar(role)
+        _topbar(role)
 
 
 def content_padding() -> None:
-    """Render a spacer div equal to the navbar height so content isn't covered.
-
-    Call this immediately after the navbar on every page so the fixed
-    navbar doesn't overlap page content.
-    """
-    st.markdown(
-        '<div class="acp-topbar-spacer"></div>',
-        unsafe_allow_html=True,
-    )
+    """Retained for compatibility; the dashboard shell uses normal flow."""
 
 
 def layout_shell(role: Optional[str], renderer: Callable[[], None],
                  title: str = "AI Cognitive Partner") -> None:
-    """Wrap a page renderer with the shared application layout.
-
-    The layout consists of a fixed glassmorphism navbar followed by the
-    page content. No sidebar is used.
-    """
     inject_design_system()
-
     if role is not None:
-        user_name = _display_name()
-        role_label = _role_label()
-        navbar(user_name, role_label, role, demo=is_demo_mode())
-        content_padding()
-
+        _sidebar(role)
+        _topbar(role)
     renderer()
     render_toasts()
     page_close()
 
 
 def toast_container() -> None:
-    """Render the toast notification container at the top-right of the page.
-
-    Call this once per page so toasts injected via session state appear.
-    """
+    from ui.components import toast
     toast()

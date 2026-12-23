@@ -68,7 +68,44 @@ scripts/run_linux.sh
 
 Open <http://localhost:8501>.
 
-## Demo login
+On Windows, `scripts\run_windows.bat` keeps application data, models,
+Hugging Face/PyTorch/pip caches, logs, backups, and temporary files under the
+project directory. Python temp files use `temp\`; model/cache files use
+`models\` and `cache\`. Do not launch bare `ollama serve` or `ollama pull`;
+use `scripts\start_ollama_windows.bat` so Ollama uses the project-local model
+directory too. Existing files in other locations are not moved or deleted.
+
+## Production and Demo data
+
+Normal startup uses the existing production database in `data\local_memory.db`
+(or `%ACP_DATA_DIR%\local_memory.db` when `ACP_DATA_DIR` is configured). The
+Demo environment is isolated and must be selected explicitly on the sign-in
+screen; it is not the default.
+
+The Windows app stores source files under
+`data\course_materials\<course-key>\<document-id>\` (or beneath the configured
+`ACP_DATA_DIR`). Back up the database, FAISS index, and course-material files
+together. Stop Streamlit first, then copy the complete data directory:
+
+```powershell
+$backup = "backups\data_$(Get-Date -Format yyyyMMdd_HHmmss)"
+Copy-Item -Path .\data -Destination $backup -Recurse
+```
+
+To restore, stop Streamlit, preserve the current `data` directory as another
+backup, then copy the contents of the chosen backup back into `data`. Do not
+restore only SQLite or only FAISS: the index, metadata, and source files must
+come from the same backup.
+
+Teacher course management supports course creation/editing/archiving, ordered
+units and lessons, processed material placement by lesson/concept, safe file
+renaming and staged replacement, prompt revisions scoped to courses, units,
+lessons, or educational tasks, and evidence-traced diagnostic reports with
+review history. A replacement is processed before the previous version is
+archived; every new material must finish processing before approval and
+publication.
+
+Demo credentials are available only after choosing **Demo**:
 
 ```text
 demo_teacher   / TeacherDemo2026!

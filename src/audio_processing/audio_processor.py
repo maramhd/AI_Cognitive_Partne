@@ -18,7 +18,10 @@ from src.document_processing.doc_processor import DocumentChunk
 
 logger = logging.getLogger(__name__)
 
-AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm"}
+AUDIO_EXTENSIONS = {
+    ".mp3", ".wav", ".m4a", ".ogg", ".aac", ".webm",
+    ".flac", ".opus", ".wma",
+}
 
 
 def _find_ffmpeg() -> Optional[str]:
@@ -94,9 +97,12 @@ def _get_audio_duration(file_path: str) -> Optional[float]:
 class AudioProcessor:
     """Process audio files into DocumentChunk objects with metadata."""
 
-    def __init__(self) -> None:
+    def __init__(self, language: Optional[str] = None) -> None:
         self._whisper_model = None
         self._whisper_initialized = False
+        # Auto-detection on short recordings frequently picks a random
+        # language (e.g. Korean). Callers can force the spoken language.
+        self.language = (language or os.getenv("WHISPER_LANGUAGE") or "").strip() or None
 
     # ------------------------------------------------------------------
     # Transcription via faster-whisper (FFmpeg required for audio decoding)
@@ -141,7 +147,10 @@ class AudioProcessor:
         if model is None:
             return None
         try:
-            segments, info = model.transcribe(str(file_path))
+            transcribe_kwargs = {"beam_size": 1, "vad_filter": True}
+            if self.language:
+                transcribe_kwargs["language"] = self.language
+            segments, info = model.transcribe(str(file_path), **transcribe_kwargs)
             result: List[Dict[str, Any]] = []
             for segment in segments:
                 text = (getattr(segment, "text", "") or "").strip()
@@ -214,6 +223,9 @@ class AudioProcessor:
                         "media_type": "audio",
                         "content_hash": content_hash,
                         "timestamp_display": f"{_format_duration(seg['start'])} - {_format_duration(seg['end'])}",
+                        "audio_timestamp_start": seg["start"],
+                        "audio_timestamp_end": seg["end"],
+                        "transcript_text": seg["text"],
                         "transcription_available": True,
                         "language": "auto",
                     },

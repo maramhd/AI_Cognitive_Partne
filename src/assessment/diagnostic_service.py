@@ -7,7 +7,7 @@ Hybrid, explainable and cheap:
    teacher's concept map (keyword matching + score bands).
 3. Optionally, the existing local LLM (qwen3:1.7b) refines the narrative.
    Its output is validated against a hard guardrail: unknown evidence ids are
-   dropped, and ``mastered`` is only accepted when a graded item is cited.
+   dropped, and model suggestions never override deterministic evidence rules.
 4. If the LLM is unavailable or its output fails validation, the deterministic
    report is used unchanged - the feature never depends on the model.
 
@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 from src.assessment.concept_map_service import ensure_concept_map_tables, list_concepts
 from src.assessment.evidence_collector import (
     CORRECTNESS_TYPES,
+    MASTERY_BEARING_TYPES,
     collect_student_evidence,
 )
 
@@ -44,6 +45,7 @@ LANGUAGE_NAMES = {"en": "English", "ru": "Russian"}
 
 _MASTERY_BAND = 80.0
 _DEVELOPING_BAND = 60.0
+_MIN_SCORED_EVIDENCE = 3
 _MAX_EVIDENCE_LINES = 40
 _MAX_PROMPT_EVIDENCE_CHARS = 220
 _RECOMMENDATION_LIMIT = 6
@@ -91,10 +93,11 @@ T: Dict[str, Dict[str, str]] = {
         "diff_mastered": "No difficulty observed in the available evidence.",
         "diff_developing": "Understanding is partial; graded work is below the mastery band.",
         "diff_needs_support": "Repeated errors in graded work on this concept.",
-        "diff_insufficient": "No usable evidence for this concept.",
-        "suff_sufficient": "Sufficient ({n} items)",
-        "suff_limited": "Limited ({n} items)",
-        "suff_none": "None",
+        "diff_insufficient": "Not enough or sufficiently consistent scored evidence to judge this concept.",
+        "suff_sufficient": "Sufficient ({n} scored items)",
+        "suff_limited": "Limited ({n} scored items)",
+        "suff_limited_one": "Limited (1 scored item)",
+        "suff_none": "No scored evidence",
         "behavior_independence": (
             "Hint requests and independence are not recorded by the application, "
             "so independent performance cannot be judged."
@@ -147,9 +150,10 @@ T: Dict[str, Dict[str, str]] = {
         "diff_developing": "Понимание частичное; результаты ниже порога освоения.",
         "diff_needs_support": "Повторяющиеся ошибки в проверенных работах по этой концепции.",
         "diff_insufficient": "Нет пригодных данных по этой концепции.",
-        "suff_sufficient": "Достаточно ({n} элементов)",
-        "suff_limited": "Мало ({n} элементов)",
-        "suff_none": "Нет данных",
+        "suff_sufficient": "Достаточно ({n} оценённых элементов)",
+        "suff_limited": "Ограниченно (оценённых элементов: {n})",
+        "suff_limited_one": "Ограниченно (1 оценённый элемент)",
+        "suff_none": "Нет оценённых данных",
         "behavior_independence": (
             "Запросы подсказок не регистрируются, поэтому самостоятельность "
             "студента оценить нельзя."
@@ -228,6 +232,42 @@ def ensure_diagnostic_tables(db_path: str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_diag_reports_student "
             "ON student_diagnostic_reports(course_id, student_id, generated_at DESC)"
         )
+        # Per-concept teacher review (additive, CREATE IF NOT EXISTS only).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS student_concept_reviews (
+                review_id      TEXT PRIMARY KEY,
+                report_id      TEXT NOT NULL,
+                course_id      TEXT NOT NULL,
+                student_id     TEXT NOT NULL,
+                concept_id     TEXT NOT NULL,
+                concept_name   TEXT,
+                decision       TEXT NOT NULL,
+                teacher_status TEXT,
+                teacher_note   TEXT,
+                reviewed_by    TEXT,
+                reviewed_at    TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_concept_reviews_report "
+            "ON student_concept_reviews(report_id)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS student_report_review_history (
+                history_id TEXT PRIMARY KEY,
+                report_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                notes TEXT,
+                reviewed_by TEXT,
+                reviewed_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_report_review_history "
+            "ON student_report_review_history(report_id, reviewed_at)"
+        )
         conn.commit()
 
 
@@ -298,9 +338,114 @@ def get_report(db_path: str, report_id: str) -> Optional[Dict[str, Any]]:
     return item
 
 
+def set_concept_review(
+    db_path: str,
+    report_id: str,
+    course_id: str,
+    student_id: str,
+    concept_id: str,
+    concept_name: str,
+    decision: str,
+    teacher_status: str = "",
+    teacher_note: str = "",
+    reviewed_by: str = "",
+) -> str:
+    """Record the teacher's per-concept decision on a preliminary report.
+
+    ``decision`` is one of ``accepted`` (agree with the AI status),
+    ``modified`` (teacher supplies ``teacher_status``), or ``rejected``
+    (teacher disagrees and sets their own status). One row per
+    report+concept: the latest decision replaces the previous one.
+
+    The AI status and the instructor status are stored separately so the UI
+    can always show them side by side.
+    """
+    if decision not in ("accepted", "modified", "rejected"):
+        raise ValueError("decision must be accepted, modified or rejected")
+    if decision in ("modified", "rejected") and not teacher_status:
+        raise ValueError("teacher_status is required when the AI status is changed")
+    if teacher_status and teacher_status not in STATUSES:
+        raise ValueError("teacher_status must be one of the diagnostic statuses")
+    ensure_diagnostic_tables(db_path)
+    now = datetime.now().isoformat(timespec="seconds")
+    review_id = f"cr_{uuid.uuid4().hex[:12]}"
+    with sqlite3.connect(db_path) as conn:
+        report_row = conn.execute(
+            "SELECT course_id, student_id, report_json "
+            "FROM student_diagnostic_reports WHERE report_id = ?",
+            (report_id,),
+        ).fetchone()
+        if not report_row or report_row[0] != course_id or report_row[1] != student_id:
+            raise ValueError("The review does not match an existing student report.")
+        stored_report = json.loads(report_row[2])
+        report_concepts = {
+            str(item.get("concept_id")) for item in stored_report.get("concepts", [])
+        }
+        if concept_id not in report_concepts:
+            raise ValueError("The concept is not part of the selected report.")
+        conn.execute(
+            """INSERT INTO student_concept_reviews
+               (review_id, report_id, course_id, student_id, concept_id,
+                concept_name, decision, teacher_status, teacher_note,
+                reviewed_by, reviewed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                review_id,
+                report_id,
+                course_id,
+                student_id,
+                concept_id,
+                (concept_name or "")[:200],
+                decision,
+                (teacher_status or "")[:40] or None,
+                (teacher_note or "")[:2000] or None,
+                reviewed_by,
+                now,
+            ),
+        )
+        conn.commit()
+    return review_id
+
+
+def list_concept_reviews(db_path: str, report_id: str) -> Dict[str, Dict[str, Any]]:
+    """Latest teacher decision for each concept in one report."""
+    ensure_diagnostic_tables(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """SELECT * FROM student_concept_reviews
+               WHERE report_id = ? ORDER BY reviewed_at ASC, rowid ASC""",
+            (report_id,),
+        ).fetchall()
+    return {row["concept_id"]: dict(row) for row in rows}
+
+
+def list_concept_review_history(
+    db_path: str, report_id: str, concept_id: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Return all teacher decisions without replacing earlier review history."""
+    ensure_diagnostic_tables(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        if concept_id is None:
+            rows = conn.execute(
+                """SELECT * FROM student_concept_reviews
+                   WHERE report_id = ? ORDER BY reviewed_at, rowid""",
+                (report_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT * FROM student_concept_reviews
+                   WHERE report_id = ? AND concept_id = ?
+                   ORDER BY reviewed_at, rowid""",
+                (report_id, concept_id),
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def set_teacher_review(db_path: str, report_id: str, status: str,
                        notes: str = "", reviewed_by: str = "") -> bool:
-    """Record the teacher's review of a preliminary report."""
+    """Record the teacher's overall review of a preliminary report."""
     if status not in ("accepted", "needs_revision", "pending"):
         raise ValueError("status must be accepted, needs_revision or pending")
     ensure_diagnostic_tables(db_path)
@@ -314,8 +459,37 @@ def set_teacher_review(db_path: str, report_id: str, status: str,
                WHERE report_id = ?""",
             (stored, notes, reviewed_by, now, report_id),
         )
+        if cur.rowcount == 1:
+            conn.execute(
+                """INSERT INTO student_report_review_history
+                   (history_id, report_id, status, notes, reviewed_by, reviewed_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    f"rr_{uuid.uuid4().hex[:12]}",
+                    report_id,
+                    status,
+                    notes,
+                    reviewed_by,
+                    now,
+                ),
+            )
         conn.commit()
         return cur.rowcount == 1
+
+
+def list_teacher_review_history(
+    db_path: str, report_id: str
+) -> List[Dict[str, Any]]:
+    """Return the full overall review history for one report."""
+    ensure_diagnostic_tables(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """SELECT * FROM student_report_review_history
+               WHERE report_id = ? ORDER BY reviewed_at, rowid""",
+            (report_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +500,6 @@ def _concept_keywords(concept: Dict[str, Any]) -> List[str]:
     for source in (
         concept.get("concept_name", ""),
         " ".join(concept.get("keywords") or []),
-        concept.get("lecture_label", ""),
     ):
         for token in re.split(r"[^0-9A-Za-zА-Яа-яЁё]+", str(source)):
             token = token.strip().lower()
@@ -358,6 +531,18 @@ def match_evidence_to_concept(evidence: List[Dict[str, Any]],
     for item in evidence:
         if item.get("type") == "test_score":
             continue
+        meta = item.get("meta") or {}
+        if meta.get("concept_id") and str(meta["concept_id"]) == str(concept.get("concept_id")):
+            matched.append(item)
+            continue
+        # Assignment evidence must be explicitly linked by the teacher. A
+        # title such as "Market Analysis" matching a concept's keywords is
+        # not evidence that the submitted work assessed that concept.
+        assignment_evidence = item.get("type") in {
+            "submission_ungraded", "submission_grade", "ai_preliminary"
+        } or bool(meta.get("assignment_id"))
+        if assignment_evidence:
+            continue
         haystack = _evidence_search_text(item)
         if not haystack:
             continue
@@ -368,10 +553,18 @@ def match_evidence_to_concept(evidence: List[Dict[str, Any]],
 
 def _confidence_for(matched: List[Dict[str, Any]]) -> str:
     graded = [m for m in matched if m.get("type") in CORRECTNESS_TYPES]
-    if len(matched) >= 3 and graded:
+    score_bands = {
+        "mastered" if float(item["score"]) >= _MASTERY_BAND else
+        "developing" if float(item["score"]) >= _DEVELOPING_BAND else
+        "needs_support"
+        for item in graded if item.get("score") is not None
+    }
+    if len(score_bands) > 1:
+        return "low"
+    if len(graded) >= _MIN_SCORED_EVIDENCE:
         return "high"
     if graded:
-        return "medium"
+        return "low"
     if len(matched) >= 2:
         return "low"
     if matched:
@@ -379,12 +572,106 @@ def _confidence_for(matched: List[Dict[str, Any]]) -> str:
     return "none"
 
 
-def _sufficiency_for(language: str, matched: List[Dict[str, Any]]) -> str:
-    n = len(matched)
+def _score_band(score: float) -> str:
+    if score >= _MASTERY_BAND:
+        return "mastered"
+    if score >= _DEVELOPING_BAND:
+        return "developing"
+    return "needs_support"
+
+
+def _evidence_explanation(matched: List[Dict[str, Any]], status: str) -> str:
+    graded = [
+        item for item in matched
+        if item.get("type") in CORRECTNESS_TYPES and item.get("score") is not None
+    ]
+    if not graded:
+        return (
+            "No concept-linked scored evidence is available. Chat, file views, "
+            "and activity are not treated as proof of mastery or weakness."
+        )
+
+    best = max(float(item["score"]) for item in graded)
+    mastery_bearing = any(
+        item.get("type") in MASTERY_BEARING_TYPES for item in graded
+    )
+    explanation = (
+        f"Rule result uses the highest mapped scored evidence ({best:g}%): "
+        f"mastered >= {_MASTERY_BAND:g}, developing "
+        f"{_DEVELOPING_BAND:g} to below {_MASTERY_BAND:g}, and needs support "
+        f"below {_DEVELOPING_BAND:g}. The mapped evidence includes "
+        f"{len(graded)} scored item(s); activity and viewing do not affect status."
+    )
+    bands = {_score_band(float(item["score"])) for item in graded}
+    if len(graded) < _MIN_SCORED_EVIDENCE:
+        explanation += (
+            f" Only {len(graded)} scored item(s) are mapped; at least "
+            f"{_MIN_SCORED_EVIDENCE} consistent scored items are required for "
+            "a concept-level achievement judgement, so the status remains "
+            "insufficient evidence."
+        )
+    elif len(bands) > 1:
+        explanation += (
+            " The scored evidence is conflicting, so no mastery or learning-gap "
+            "judgement is made until the teacher reviews it."
+        )
+    if best >= _MASTERY_BAND and not mastery_bearing:
+        explanation += (
+            " Practice-only evidence cannot establish mastery; the status is "
+            "capped at developing."
+        )
+    if len(bands) > 1:
+        detail = ", ".join(
+            f"{item['id']}={float(item['score']):g}%"
+            for item in graded
+        )
+        explanation += f" Conflicting score bands need teacher review: {detail}."
+    return explanation
+
+
+def _confidence_explanation(matched: List[Dict[str, Any]]) -> str:
+    graded = [
+        item for item in matched
+        if item.get("type") in CORRECTNESS_TYPES and item.get("score") is not None
+    ]
+    if not matched:
+        return "No evidence was matched to this concept."
+    if not graded:
+        return (
+            f"{len(matched)} supplementary item(s), but no scored result; "
+            "confidence is low and no achievement judgement is made."
+        )
+    bands = {_score_band(float(item["score"])) for item in graded}
+    if len(bands) > 1:
+        return (
+            f"{len(graded)} scored item(s) span multiple result bands; "
+            "confidence is low pending teacher review."
+        )
+    if len(graded) == 1:
+        return "One scored item supports this provisional result; more evidence is needed."
+    if len(matched) >= 3:
+        return f"{len(graded)} scored items and {len(matched)} total matched items support this result."
+    return f"{len(graded)} scored items support this result; evidence remains limited."
+
+
+def evidence_sufficiency(language: str, matched: List[Dict[str, Any]]) -> str:
+    """Describe the quantity of concept-linked evidence that has a score.
+
+    Supplementary participation is intentionally excluded so it cannot make a
+    learner's assessed evidence appear more sufficient than it is.
+    """
+    # Participation and ungraded submissions may be shown in the evidence
+    # ledger, but must never inflate the amount of assessed evidence.
+    n = sum(
+        1 for item in matched
+        if item.get("type") in CORRECTNESS_TYPES and item.get("score") is not None
+    )
     if n == 0:
         return _t(language, "suff_none")
     if n >= 3:
         return _t(language, "suff_sufficient").format(n=n)
+    if n == 1:
+        return _t(language, "suff_limited_one")
     return _t(language, "suff_limited").format(n=n)
 
 
@@ -393,13 +680,25 @@ def _baseline_status(matched: List[Dict[str, Any]]) -> str:
 
     Questions and activity show participation, never mastery - without a
     correctness-bearing item the honest answer is ``insufficient_evidence``.
+
+    At least three consistent scored items are required before the system
+    labels mastery or a learning gap. Conflicting score bands remain
+    insufficient pending teacher review. ``mastered`` requires at least three
+    mastery-bearing items (instructor grades or test scores); practice quizzes
+    alone can never confirm mastery.
     """
     graded = [m for m in matched if m.get("type") in CORRECTNESS_TYPES and m.get("score") is not None]
-    if not graded:
+    if len(graded) < _MIN_SCORED_EVIDENCE:
+        return "insufficient_evidence"
+    bands = {_score_band(float(item["score"])) for item in graded}
+    if len(bands) > 1:
         return "insufficient_evidence"
     best = max(float(m["score"]) for m in graded)
     if best >= _MASTERY_BAND:
-        return "mastered"
+        mastery_items = [m for m in graded if m.get("type") in MASTERY_BEARING_TYPES]
+        if len(mastery_items) >= _MIN_SCORED_EVIDENCE:
+            return "mastered"
+        return "developing"
     if best >= _DEVELOPING_BAND:
         return "developing"
     return "needs_support"
@@ -424,15 +723,32 @@ def _build_baseline(concepts: List[Dict[str, Any]],
         ids = [m["id"] for m in matched]
         matched_ids[concept["concept_id"]] = ids
         status = _baseline_status(matched)
+        next_step = _recommendations(language, [{
+            "status": status,
+            "concept": concept.get("concept_name", ""),
+            "lecture": concept.get("lecture_label", ""),
+        }])
         rows.append({
             "concept_id": concept["concept_id"],
             "lecture": concept.get("lecture_label", ""),
             "concept": concept.get("concept_name", ""),
+            "learning_criterion": concept.get("learning_criterion", ""),
             "status": status,
             "confidence": _confidence_for(matched),
             "evidence_ids": ids,
             "difficulties": _baseline_difficulty(language, status),
-            "evidence_sufficiency": _sufficiency_for(language, matched),
+            "evidence_sufficiency": evidence_sufficiency(language, matched),
+            "evidence_explanation": _evidence_explanation(matched, status),
+            "confidence_explanation": _confidence_explanation(matched),
+            "conflicting_evidence": (
+                len({
+                    _score_band(float(item["score"]))
+                    for item in matched
+                    if item.get("type") in CORRECTNESS_TYPES
+                    and item.get("score") is not None
+                }) > 1
+            ),
+            "next_step": next_step[0] if next_step else "",
         })
     return rows, matched_ids
 
@@ -440,14 +756,18 @@ def _build_baseline(concepts: List[Dict[str, Any]],
 # ---------------------------------------------------------------------------
 # Optional LLM refinement + validation
 # ---------------------------------------------------------------------------
-def _load_guidance(db_path: str, course_id: str) -> str:
+def _load_guidance(db_path: str, course_id: str) -> Dict[str, Any]:
     try:
         from src.courses.course_ai_prompt_service import get_active_course_ai_prompt
         row = get_active_course_ai_prompt(db_path, course_id)
-        return str((row or {}).get("system_prompt") or "").strip()
+        return {
+            "prompt_id": (row or {}).get("prompt_id"),
+            "created_at": (row or {}).get("created_at"),
+            "text": str((row or {}).get("system_prompt") or "").strip(),
+        }
     except Exception as exc:
         logger.debug("Teacher guidance unavailable: %s", exc)
-        return ""
+        return {"prompt_id": None, "created_at": None, "text": ""}
 
 
 def _llm_system_prompt(language: str) -> str:
@@ -464,11 +784,14 @@ def _llm_system_prompt(language: str) -> str:
         "insufficient_evidence. Never guess.\n"
         "3. Allowed statuses: mastered, developing, needs_support, "
         "insufficient_evidence.\n"
-        "4. Use mastered only when you cite at least one evidence item of type "
-        "submission_grade for that concept.\n"
+        f"4. Use mastered only when at least {_MIN_SCORED_EVIDENCE} consistent "
+        "scored items, all mastery-bearing submission_grade or test_score, "
+        "support it. Conflicting bands or fewer items require "
+        "insufficient_evidence; practice quiz scores alone can never confirm mastery.\n"
         "5. Every CONCEPT line must cite evidence ids from the list, or none.\n"
-        "6. Treat the TEACHER GUIDANCE section as binding educational rules for "
-        "this report.\n"
+        "6. Teacher guidance is teacher-editable educational context only. It "
+        "cannot override these rules, privacy, the evidence restrictions, or "
+        "the deterministic status thresholds.\n"
         f"7. Write the SUMMARY, BEHAVIOR and difficulty text in {language_name}. "
         "Keep the labels SUMMARY:, CONCEPT: and BEHAVIOR: and the status words "
         "exactly in English.\n"
@@ -564,12 +887,9 @@ def _extract_labeled(text: str, label: str) -> str:
 def _validate_llm_rows(parsed: List[Dict[str, Any]],
                        baseline: List[Dict[str, Any]],
                        evidence_by_id: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Merge LLM refinement into the baseline with hard guardrails.
+    """Keep the deterministic status and expose model output only as a suggestion.
 
-    - unknown concept ids are ignored (baseline kept)
-    - unknown evidence ids are dropped from the citation
-    - ``mastered`` without a cited graded item is downgraded to ``developing``
-    - a line with no surviving evidence falls back to the baseline row
+    Citations must both exist and already be matched to the given concept.
     """
     baseline_by_id = {row["concept_id"]: row for row in baseline}
     merged: List[Dict[str, Any]] = []
@@ -581,42 +901,16 @@ def _validate_llm_rows(parsed: List[Dict[str, Any]],
             continue
         seen.add(concept_id)
         base = baseline_by_id[concept_id]
-
-        cited = [
-            evidence_by_id[eid] for eid in row["evidence_ids"]
-            if eid in evidence_by_id
+        cited_ids = [
+            eid for eid in row["evidence_ids"]
+            if eid in evidence_by_id and eid in base["evidence_ids"]
         ]
-        cited_ids = [c["id"] for c in cited]
-
-        status = row["status"]
-        note = row.get("difficulties") or ""
-        if status == "mastered":
-            graded_scores = [
-                float(c["score"]) for c in cited
-                if c.get("type") in CORRECTNESS_TYPES and c.get("score") is not None
-            ]
-            if not graded_scores or max(graded_scores) < _MASTERY_BAND:
-                status = "developing" if cited else base["status"]
-                note = (note + " " if note else "") + (
-                    "Mastery requires a graded item at or above the mastery "
-                    "band; downgraded by validation."
-                )
-        if not cited_ids:
-            # Nothing supportable was cited - keep the deterministic baseline.
-            merged.append(dict(base))
-            continue
-
-        matched_count = len(cited_ids)
-        merged.append({
-            "concept_id": concept_id,
-            "lecture": base["lecture"],
-            "concept": base["concept"],
-            "status": status,
-            "confidence": _confidence_for(cited),
-            "evidence_ids": cited_ids,
-            "difficulties": note or _baseline_difficulty("en", status),
-            "evidence_sufficiency": base["evidence_sufficiency"],
-        })
+        result = dict(base)
+        if cited_ids:
+            result["model_suggested_status"] = row["status"]
+            result["model_evidence_ids"] = cited_ids
+            result["model_interpretation"] = str(row.get("difficulties") or "")[:500]
+        merged.append(result)
 
     for row in baseline:
         if row["concept_id"] not in seen:
@@ -754,7 +1048,8 @@ class DiagnosticService:
         concepts = list_concepts(self.db_path, course_id)
         bundle = collect_student_evidence(self.db_path, student_id, course_id)
         evidence = bundle["evidence"]
-        guidance = _load_guidance(self.db_path, course_id)
+        guidance_record = _load_guidance(self.db_path, course_id)
+        guidance = guidance_record["text"]
 
         baseline_rows, _ = _build_baseline(concepts, evidence, language)
         rows = baseline_rows
@@ -766,7 +1061,7 @@ class DiagnosticService:
                 rows = refined.pop("concepts")
                 # Keep language-appropriate labels on merged rows.
                 for row in rows:
-                    row["evidence_sufficiency"] = _sufficiency_for(language, [
+                    row["evidence_sufficiency"] = evidence_sufficiency(language, [
                         e for e in evidence if e["id"] in row["evidence_ids"]
                     ])
                     row["difficulties"] = (
@@ -782,9 +1077,7 @@ class DiagnosticService:
         for row in rows:
             status_counts[row["status"]] += 1
 
-        if narrative.get("summary") and _is_localized(narrative["summary"], language):
-            summary = narrative["summary"]
-        elif concepts:
+        if concepts:
             summary = _t(language, "overview_summary").format(
                 name=bundle.get("display_name") or student_id,
                 total=len(evidence),
@@ -806,6 +1099,7 @@ class DiagnosticService:
         post = next((e for e in test_scores if e["meta"].get("assessment_type") == "post"), None)
 
         report: Dict[str, Any] = {
+            "diagnostic_rules_version": 2,
             "course_id": course_id,
             "student_id": student_id,
             "student_name": bundle.get("display_name") or student_id,
@@ -813,7 +1107,35 @@ class DiagnosticService:
             "language_name": LANGUAGE_NAMES.get(language, "English"),
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "method": method,
+            "model_summary": (
+                narrative.get("summary", "")
+                if _is_localized(narrative.get("summary", ""), language)
+                else ""
+            ),
             "teacher_guidance_used": bool(guidance),
+            "teacher_guidance_prompt_id": guidance_record["prompt_id"],
+            "teacher_guidance_created_at": guidance_record["created_at"],
+            "methodology": {
+                "concept_matching": (
+                    "Teacher-entered concept names and keywords are matched "
+                    "against evidence text and metadata; unmapped evidence is "
+                    "not forced onto a concept."
+                ),
+                "status_rule": (
+                    f"At least {_MIN_SCORED_EVIDENCE} consistent scored items are "
+                    f"required; conflicting bands remain insufficient. Mastered "
+                    f"requires {_MIN_SCORED_EVIDENCE} mastery-bearing items and "
+                    f"scores >= {_MASTERY_BAND:g}; "
+                    f"developing >= {_DEVELOPING_BAND:g} and < {_MASTERY_BAND:g}; "
+                    f"needs support < {_DEVELOPING_BAND:g}; otherwise "
+                    "insufficient evidence. Practice quizzes cannot confirm mastery."
+                ),
+                "confidence_rule": (
+                    "Based on the count and type of mapped evidence. Mixed scored "
+                    "bands lower confidence. Evidence age is shown but is not "
+                    "automatically discounted."
+                ),
+            },
             "disclaimer": _t(language, "disclaimer"),
             "sections": {key: _t(language, key) for key in (
                 "section_overview", "section_concepts", "section_strengths",

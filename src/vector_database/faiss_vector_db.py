@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -70,7 +71,9 @@ class FAISSVectorStore:
     def __init__(self, index_path: str = DEFAULT_INDEX_PATH,
                  meta_db_path: str = DEFAULT_META_DB,
                  embedding_dim: int = 384):
-        self.index_path = Path(index_path)
+        self._base_index_path = Path(index_path).resolve()
+        self.index_path = self._base_index_path
+        self._index_generation = 0
         self.meta_db_path = Path(meta_db_path)
         self.embedding_dim = embedding_dim
         self._lock = threading.RLock()
@@ -197,6 +200,7 @@ class FAISSVectorStore:
                 timestamp_location TEXT,
                 embedding_model TEXT,
                 embedding_dimension INTEGER,
+                metadata TEXT,
                 FOREIGN KEY (source_id) REFERENCES documents(doc_id),
                 FOREIGN KEY (course_id) REFERENCES courses(course_id),
                 FOREIGN KEY (chunk_id) REFERENCES chunks(chunk_id)
@@ -205,6 +209,34 @@ class FAISSVectorStore:
             CREATE INDEX IF NOT EXISTS idx_knowledge_source ON knowledge_items(source_id);
             CREATE INDEX IF NOT EXISTS idx_knowledge_content_hash ON knowledge_items(content_hash);
             CREATE INDEX IF NOT EXISTS idx_knowledge_approval ON knowledge_items(approval_status);
+
+            CREATE TABLE IF NOT EXISTS course_materials (
+                doc_id TEXT PRIMARY KEY,
+                course_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                file_hash TEXT NOT NULL,
+                file_size INTEGER,
+                source_type TEXT DEFAULT 'pdf',
+                total_pages INTEGER DEFAULT 0,
+                uploaded_at TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                governance_status TEXT NOT NULL DEFAULT 'pending_review',
+                publication_status TEXT NOT NULL DEFAULT 'draft',
+                chunk_count INTEGER DEFAULT 0,
+                metadata TEXT,
+                FOREIGN KEY (doc_id) REFERENCES documents(doc_id),
+                FOREIGN KEY (course_id) REFERENCES courses(course_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_course_materials_course ON course_materials(course_id);
+            CREATE INDEX IF NOT EXISTS idx_course_materials_status ON course_materials(status);
+            CREATE INDEX IF NOT EXISTS idx_course_materials_governance ON course_materials(governance_status);
+            CREATE INDEX IF NOT EXISTS idx_course_materials_publication ON course_materials(publication_status);
+
+            CREATE TABLE IF NOT EXISTS vector_index_state (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                active_index_path TEXT NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 0
+            );
         """)
         conn.execute("""CREATE TABLE IF NOT EXISTS courses (
             course_id TEXT PRIMARY KEY,
@@ -217,6 +249,12 @@ class FAISSVectorStore:
             created_at TEXT NOT NULL
         )""")
         self._migrate_schema(conn)
+        conn.execute(
+            """INSERT OR IGNORE INTO vector_index_state
+               (singleton_id, active_index_path, generation)
+               VALUES (1, ?, 0)""",
+            (str(self._base_index_path),),
+        )
         conn.commit()
         logger.info("SQLite metadata tables initialized")
 
@@ -555,6 +593,76 @@ class FAISSVectorStore:
         )
         conn.commit()
 
+    def rename_document_record(
+        self, doc_id: str, new_filename: str, metadata_updates: Dict[str, Any]
+    ) -> None:
+        """Rename a document consistently across citation and reporting tables."""
+        with self._lock:
+            conn = self._get_db()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT filename, metadata FROM documents WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchone()
+                if not row:
+                    raise ValueError(f"Unknown document: {doc_id}")
+
+                try:
+                    metadata = json.loads(row["metadata"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    metadata = {}
+                metadata.update(metadata_updates)
+
+                conn.execute(
+                    "UPDATE documents SET filename = ?, metadata = ? WHERE doc_id = ?",
+                    (
+                        new_filename,
+                        json.dumps(metadata, ensure_ascii=False),
+                        doc_id,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE document_hashes SET filename = ? WHERE doc_id = ?",
+                    (new_filename, doc_id),
+                )
+                conn.execute(
+                    "UPDATE chunks SET source_file = ? WHERE doc_id = ?",
+                    (new_filename, doc_id),
+                )
+                conn.execute(
+                    "UPDATE images SET source_filename = ? WHERE doc_id = ?",
+                    (new_filename, doc_id),
+                )
+
+                tables = {
+                    item["name"]
+                    for item in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+                if "course_materials" in tables:
+                    conn.execute(
+                        "UPDATE course_materials SET filename = ? WHERE doc_id = ?",
+                        (new_filename, doc_id),
+                    )
+                if "knowledge_items" in tables:
+                    conn.execute(
+                        "UPDATE knowledge_items SET file_name = ? WHERE source_id = ?",
+                        (new_filename, doc_id),
+                    )
+                if "course_material_links" in tables:
+                    conn.execute(
+                        """UPDATE course_material_links
+                           SET display_name = ?
+                           WHERE doc_id = ? AND display_name = ?""",
+                        (new_filename, doc_id, row["filename"]),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
     def update_document_status(self, doc_id: str, status: str) -> None:
         conn = self._get_db()
         cursor = conn.execute(
@@ -631,20 +739,34 @@ class FAISSVectorStore:
     # FAISS index persistence
     # ------------------------------------------------------------------
     def _load_or_create_index(self) -> None:
-        """Load existing FAISS index or create a new one."""
+        """Load the SQLite-selected immutable index generation."""
         with self._lock:
-            if self.index_path.exists():
-                try:
-                    self.index = faiss.read_index(str(self.index_path))
-                    logger.info(
-                        f"Loaded FAISS index: {self.index_path} "
-                        f"({self.index.ntotal} vectors)"
+            conn = self._get_db()
+            path, generation = self._active_index_state(conn)
+            self.index_path = path
+            self._index_generation = generation
+            if path.exists():
+                self.index = faiss.read_index(str(path))
+                if self.index.d != self.embedding_dim:
+                    raise RuntimeError(
+                        f"Active FAISS index dimension {self.index.d} does not "
+                        f"match configured dimension {self.embedding_dim}."
                     )
-                    self._rebuild_id_map()
-                    self._index_loaded = True
-                    return
-                except Exception as e:
-                    logger.warning(f"Failed to load FAISS index: {e}. Creating new.")
+                self._rebuild_id_map(conn)
+                self._index_loaded = True
+                logger.info(
+                    "Loaded FAISS index generation %s: %s (%s vectors)",
+                    generation, path, self.index.ntotal,
+                )
+                return
+
+            chunk_count = conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE row_id IS NOT NULL"
+            ).fetchone()[0]
+            if generation or chunk_count:
+                raise FileNotFoundError(
+                    f"Active FAISS generation is missing: {path}"
+                )
             self._create_new_index()
 
     def _create_new_index(self) -> None:
@@ -657,9 +779,9 @@ class FAISSVectorStore:
         self._index_loaded = True
         logger.info(f"Created new FAISS index (dim={self.embedding_dim})")
 
-    def _rebuild_id_map(self) -> None:
+    def _rebuild_id_map(self, conn: Optional[sqlite3.Connection] = None) -> None:
         """Rebuild the in-memory ID map from the SQLite chunks table."""
-        conn = self._get_db()
+        conn = conn or self._get_db()
         cursor = conn.execute("SELECT chunk_id, row_id FROM chunks WHERE row_id IS NOT NULL")
         self._id_map = {}
         max_row = -1
@@ -672,55 +794,203 @@ class FAISSVectorStore:
         self._next_row_id = max(max_row, max_faiss_row) + 1
         logger.info(f"Rebuilt ID map: {len(self._id_map)} entries, next_row_id={self._next_row_id}")
 
-    def _faiss_row_ids(self) -> set:
-        if self.index is None or self.index.ntotal == 0:
+    def _active_index_state(
+        self, conn: sqlite3.Connection
+    ) -> Tuple[Path, int]:
+        row = conn.execute(
+            """SELECT active_index_path, generation
+               FROM vector_index_state WHERE singleton_id = 1"""
+        ).fetchone()
+        if not row:
+            raise RuntimeError("The active FAISS generation record is missing.")
+        path = Path(row["active_index_path"]).resolve()
+        if path.parent != self._base_index_path.parent:
+            raise RuntimeError(
+                "The active FAISS generation points outside the configured index directory."
+            )
+        return path, int(row["generation"])
+
+    def _refresh_active_generation(
+        self, conn: Optional[sqlite3.Connection] = None
+    ) -> None:
+        conn = conn or self._get_db()
+        path, generation = self._active_index_state(conn)
+        if (
+            self.index is not None
+            and path == self.index_path
+            and generation == self._index_generation
+        ):
+            return
+        if not path.is_file():
+            raise FileNotFoundError(f"Active FAISS generation is missing: {path}")
+        candidate = faiss.read_index(str(path))
+        if candidate.d != self.embedding_dim:
+            raise RuntimeError(
+                f"Active FAISS index dimension {candidate.d} does not match "
+                f"configured dimension {self.embedding_dim}."
+            )
+        self.index = candidate
+        self.index_path = path
+        self._index_generation = generation
+        self._rebuild_id_map(conn)
+
+    def _stage_index_generation(
+        self, candidate: faiss.Index
+    ) -> Tuple[Path, int]:
+        generation = self._index_generation + 1
+        suffix = self._base_index_path.suffix or ".bin"
+        staged_path = self._base_index_path.with_name(
+            f"{self._base_index_path.stem}.generation-{generation}-"
+            f"{uuid.uuid4().hex}{suffix}"
+        )
+        try:
+            faiss.write_index(candidate, str(staged_path))
+            with staged_path.open("rb+") as staged_file:
+                os.fsync(staged_file.fileno())
+            persisted = faiss.read_index(str(staged_path))
+            if (
+                persisted.d != self.embedding_dim
+                or persisted.ntotal != candidate.ntotal
+                or self._faiss_row_ids(persisted) != self._faiss_row_ids(candidate)
+            ):
+                raise RuntimeError("Staged FAISS generation failed verification.")
+
+            sidecar = next(
+                (
+                    source for source in (
+                        Path(str(self.index_path) + ".meta.json"),
+                        Path(str(self.index_path) + ".metadata.json"),
+                        self.index_path.with_suffix(".meta.json"),
+                    )
+                    if source.is_file()
+                ),
+                None,
+            )
+            if sidecar:
+                shutil.copy2(sidecar, Path(str(staged_path) + ".meta.json"))
+            return staged_path, generation
+        except Exception:
+            self._discard_staged_generation(staged_path)
+            raise
+
+    @staticmethod
+    def _discard_staged_generation(staged_path: Path) -> None:
+        for path in (
+            staged_path,
+            Path(str(staged_path) + ".meta.json"),
+            Path(str(staged_path) + ".metadata.json"),
+            staged_path.with_suffix(".meta.json"),
+        ):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove unreferenced FAISS stage %s", path)
+
+    def _set_active_generation(
+        self,
+        conn: sqlite3.Connection,
+        staged_path: Path,
+        generation: int,
+    ) -> None:
+        cursor = conn.execute(
+            """UPDATE vector_index_state
+               SET active_index_path = ?, generation = ?
+               WHERE singleton_id = 1""",
+            (str(staged_path), generation),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("Could not update the active FAISS generation.")
+
+    def _activate_generation(
+        self,
+        index: faiss.Index,
+        path: Path,
+        generation: int,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> None:
+        self.index = index
+        self.index_path = path
+        self._index_generation = generation
+        self._rebuild_id_map(conn)
+
+    def _publish_current_index(self) -> None:
+        """Persist a validated in-memory index as a new active generation."""
+        conn = self._get_db()
+        staged_path: Optional[Path] = None
+        committed = False
+        with self._lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._refresh_active_generation(conn)
+                if self.index is None:
+                    raise RuntimeError("No FAISS index is loaded.")
+                rows = conn.execute(
+                    "SELECT row_id, chunk_id FROM chunks WHERE row_id IS NOT NULL"
+                ).fetchall()
+                total_chunks = conn.execute(
+                    "SELECT COUNT(*) FROM chunks"
+                ).fetchone()[0]
+                row_ids = [int(row["row_id"]) for row in rows]
+                expected = set(row_ids)
+                actual = self._faiss_row_ids(self.index)
+                if (
+                    len(rows) != total_chunks
+                    or len(row_ids) != len(expected)
+                    or len(actual) != self.index.ntotal
+                    or expected != actual
+                ):
+                    raise RuntimeError(
+                        "Refusing to publish an FAISS generation that does not "
+                        "match SQLite chunk row IDs."
+                    )
+                staged_path, generation = self._stage_index_generation(self.index)
+                self._set_active_generation(conn, staged_path, generation)
+                conn.commit()
+                committed = True
+                self._activate_generation(
+                    self.index, staged_path, generation, conn
+                )
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                if staged_path and not committed:
+                    self._discard_staged_generation(staged_path)
+                raise
+
+    def _faiss_row_ids(self, index: Optional[faiss.Index] = None) -> set:
+        index = index or self.index
+        if index is None or index.ntotal == 0:
             return set()
-        id_map = getattr(self.index, "id_map", None)
+        id_map = getattr(index, "id_map", None)
         if id_map is None:
-            return set(range(self.index.ntotal))
+            return set(range(index.ntotal))
         return {
             int(row_id)
             for row_id in faiss.vector_to_array(id_map).tolist()
         }
 
+    def _faiss_row_id_values(self, index: Optional[faiss.Index] = None) -> List[int]:
+        index = index or self.index
+        if index is None or index.ntotal == 0:
+            return []
+        id_map = getattr(index, "id_map", None)
+        if id_map is None:
+            return list(range(index.ntotal))
+        return [
+            int(row_id)
+            for row_id in faiss.vector_to_array(id_map).tolist()
+        ]
+
     def rebuild_index_from_sqlite(self) -> int:
-        """Rebuild the FAISS index from SQLite chunk data.
-
-        This removes orphaned vectors and ensures FAISS matches SQLite.
-        Returns the number of vectors in the rebuilt index.
-        """
-        import faiss
-        import numpy as np
-
-        with self._lock:
-            # Create fresh index
-            base_index = faiss.IndexFlatIP(self.embedding_dim)
-            self.index = faiss.IndexIDMap2(base_index)
-            self._id_map = {}
-            self._next_row_id = 0
-
-            conn = self._get_db()
-            # We need embeddings to rebuild. Since we don't store embeddings in SQLite,
-            # we can only rebuild the ID map. The actual vectors must be re-inserted.
-            # For now, just reset and log.
-            logger.warning("rebuild_index_from_sqlite: FAISS index reset. "
-                          "Re-insert documents to populate vectors.")
-            self._save_index()
-            return 0
+        """Reject rebuilds because SQLite does not contain vector embeddings."""
+        raise RuntimeError(
+            "The FAISS index cannot be rebuilt from SQLite metadata alone; "
+            "re-embedding must use the controlled recovery workflow."
+        )
 
     def _save_index(self) -> None:
-        """Persist the FAISS index to disk."""
-        if self.index is None:
-            return
-        tmp_path = str(self.index_path) + ".tmp"
-        try:
-            faiss.write_index(self.index, tmp_path)
-            os.replace(tmp_path, str(self.index_path))
-            logger.debug(f"FAISS index saved: {self.index_path}")
-        except Exception as e:
-            logger.error(f"Failed to save FAISS index: {e}")
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+        """Publish the current index only when it exactly matches SQLite."""
+        self._publish_current_index()
 
     # ------------------------------------------------------------------
     # Document / chunk management
@@ -788,71 +1058,161 @@ class FAISSVectorStore:
             return []
 
         with self._lock:
-            if self.index is None:
-                self._create_new_index()
+            conn = self._get_db()
+            staged_path: Optional[Path] = None
+            committed = False
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._refresh_active_generation(conn)
+                if self.index is None:
+                    self._create_new_index()
 
-            vectors = []
-            row_ids = []
-            chunk_records = []
+                if course_id is None:
+                    row = conn.execute(
+                        "SELECT course_id FROM documents WHERE doc_id = ?",
+                        (doc_id,),
+                    ).fetchone()
+                    course_id = (
+                        row["course_id"] if row and row["course_id"]
+                        else "legacy-default"
+                    )
 
-            if course_id is None:
-                conn = self._get_db()
-                row = conn.execute("SELECT course_id FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-                course_id = row["course_id"] if row and row["course_id"] else "legacy-default"
+                prepared = []
+                chunk_ids = []
+                for embedded in embedded_chunks:
+                    chunk = embedded.chunk
+                    content_hash = hashlib.sha256(
+                        chunk.content.encode("utf-8")
+                    ).hexdigest()[:16]
+                    chunk_id = chunk.chunk_id or _stable_chunk_id(
+                        source_file,
+                        chunk.page_number,
+                        chunk.chunk_index,
+                        content_hash,
+                    )
+                    chunk_ids.append(chunk_id)
+                    vec = np.array(
+                        embedded.embedding, dtype=np.float32
+                    ).reshape(1, -1)
+                    if vec.shape[1] != self.embedding_dim:
+                        raise ValueError(
+                            f"Embedding dimension {vec.shape[1]} does not match "
+                            f"FAISS dimension {self.embedding_dim}."
+                        )
+                    faiss.normalize_L2(vec)
+                    metadata = chunk.metadata or {}
+                    if course_id is not None:
+                        metadata = {**metadata, "course_id": course_id}
+                    prepared.append((chunk, chunk_id, vec, metadata))
 
-            for ec in embedded_chunks:
-                chunk = ec.chunk
-                content_hash = hashlib.sha256(
-                    chunk.content.encode("utf-8")
-                ).hexdigest()[:16]
-                chunk_id = chunk.chunk_id or _stable_chunk_id(
-                    source_file, chunk.page_number, chunk.chunk_index, content_hash
+                if len(set(chunk_ids)) != len(chunk_ids):
+                    raise ValueError(
+                        "The embedding batch contains duplicate chunk IDs."
+                    )
+
+                existing = {}
+                for chunk_id in chunk_ids:
+                    row = conn.execute(
+                        "SELECT row_id FROM chunks WHERE chunk_id = ?",
+                        (chunk_id,),
+                    ).fetchone()
+                    existing[chunk_id] = row["row_id"] if row else None
+                old_row_ids = [
+                    int(row_id) for row_id in existing.values()
+                    if row_id is not None
+                ]
+                if len(old_row_ids) != len(set(old_row_ids)):
+                    raise RuntimeError(
+                        "Existing chunks share FAISS row IDs; refusing to replace them."
+                    )
+
+                candidate = faiss.clone_index(self.index)
+                candidate_ids = self._faiss_row_ids(candidate)
+                remove_ids = [
+                    row_id for row_id in old_row_ids if row_id in candidate_ids
+                ]
+                if remove_ids:
+                    removed = int(candidate.remove_ids(
+                        np.asarray(remove_ids, dtype=np.int64)
+                    ))
+                    if removed != len(remove_ids):
+                        raise RuntimeError(
+                            "FAISS did not remove every replaced chunk vector."
+                        )
+
+                sqlite_max = conn.execute(
+                    "SELECT MAX(row_id) FROM chunks WHERE row_id IS NOT NULL"
+                ).fetchone()[0]
+                next_row_id = max(
+                    self._next_row_id,
+                    max(candidate_ids, default=-1) + 1,
+                    int(sqlite_max) + 1 if sqlite_max is not None else 0,
+                )
+                vectors = []
+                row_ids = []
+                chunk_records = []
+                for chunk, chunk_id, vector, metadata in prepared:
+                    row_id = existing[chunk_id]
+                    if row_id is None:
+                        row_id = next_row_id
+                        next_row_id += 1
+                    row_id = int(row_id)
+                    vectors.append(vector)
+                    row_ids.append(row_id)
+                    chunk_records.append((
+                        chunk_id, doc_id, chunk.content, source_file,
+                        source_type, chunk.page_number, chunk.chunk_index,
+                        chunk.start_char, chunk.end_char, embedding_model,
+                        json.dumps(metadata, ensure_ascii=False), row_id, course_id,
+                    ))
+
+                candidate.add_with_ids(
+                    np.vstack(vectors),
+                    np.asarray(row_ids, dtype=np.int64),
+                )
+                staged_path, generation = self._stage_index_generation(candidate)
+
+                conn.executemany(
+                    """INSERT INTO chunks
+                       (chunk_id, doc_id, content, source_file, source_type,
+                        page_number, chunk_index, start_char, end_char,
+                        embedding_model, metadata, row_id, course_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(chunk_id) DO UPDATE SET
+                           doc_id = excluded.doc_id,
+                           content = excluded.content,
+                           source_file = excluded.source_file,
+                           source_type = excluded.source_type,
+                           page_number = excluded.page_number,
+                           chunk_index = excluded.chunk_index,
+                           start_char = excluded.start_char,
+                           end_char = excluded.end_char,
+                           embedding_model = excluded.embedding_model,
+                           metadata = excluded.metadata,
+                           row_id = excluded.row_id,
+                           course_id = excluded.course_id""",
+                    chunk_records,
+                )
+                self._set_active_generation(conn, staged_path, generation)
+                conn.commit()
+                committed = True
+                self._activate_generation(
+                    candidate, staged_path, generation, conn
                 )
 
-                vec = np.array(ec.embedding, dtype=np.float32).reshape(1, -1)
-                # Normalize for cosine similarity (inner product on normalized vectors)
-                faiss.normalize_L2(vec)
-
-                row_id = self._next_row_id
-                self._next_row_id += 1
-
-                vectors.append(vec)
-                row_ids.append(row_id)
-                self._id_map[row_id] = chunk_id
-
-                meta = chunk.metadata or {}
-                if course_id is not None:
-                    meta = {**meta, "course_id": course_id}
-                chunk_records.append((
-                    chunk_id, doc_id, chunk.content, source_file,
-                    source_type, chunk.page_number, chunk.chunk_index,
-                    chunk.start_char, chunk.end_char, embedding_model,
-                    json.dumps(meta), row_id, course_id,
-                ))
-
-            # Add to FAISS
-            all_vectors = np.vstack(vectors)
-            all_row_ids = np.array(row_ids, dtype=np.int64)
-            self.index.add_with_ids(all_vectors, all_row_ids)
-
-            # Save to SQLite
-            conn = self._get_db()
-            conn.executemany(
-                """INSERT OR REPLACE INTO chunks
-                   (chunk_id, doc_id, content, source_file, source_type,
-                    page_number, chunk_index, start_char, end_char,
-                    embedding_model, metadata, row_id, course_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                chunk_records,
-            )
-            conn.commit()
-
-            # Persist FAISS index
-            self._save_index()
-
-            inserted_ids = [r[0] for r in chunk_records]
-            logger.info(f"Inserted {len(inserted_ids)} chunks for doc {doc_id}")
-            return inserted_ids
+                inserted_ids = [record[0] for record in chunk_records]
+                logger.info(
+                    "Inserted %s chunks for doc %s", len(inserted_ids), doc_id
+                )
+                return inserted_ids
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                if staged_path and not committed:
+                    active_path, _ = self._active_index_state(conn)
+                    if active_path != staged_path:
+                        self._discard_staged_generation(staged_path)
+                raise
 
     # ------------------------------------------------------------------
     # Search
@@ -870,10 +1230,17 @@ class FAISSVectorStore:
         page_number, chunk_index, start_char, end_char), metadata, embedding_model.
         """
         with self._lock:
+            conn = self._get_db()
+            self._refresh_active_generation(conn)
             if self.index is None or self.index.ntotal == 0:
                 return []
 
             vec = np.array(query_vector, dtype=np.float32).reshape(1, -1)
+            if vec.shape[1] != self.embedding_dim:
+                raise ValueError(
+                    f"Query dimension {vec.shape[1]} does not match "
+                    f"FAISS dimension {self.embedding_dim}."
+                )
             faiss.normalize_L2(vec)
 
             # Apply source/document filters BEFORE truncating to top-k so a
@@ -892,7 +1259,6 @@ class FAISSVectorStore:
             scores, row_ids = self.index.search(vec, k)
 
             results = []
-            conn = self._get_db()
             # Older/standalone databases may not have the publication table.
             # Detect it once so search remains safe instead of raising.
             table_names = {
@@ -1050,72 +1416,129 @@ class FAISSVectorStore:
         """Delete all chunks for a document. Returns number of chunks deleted."""
         with self._lock:
             conn = self._get_db()
-            cursor = conn.execute(
-                "SELECT chunk_id, row_id FROM chunks WHERE doc_id = ?", (doc_id,)
-            )
-            rows = cursor.fetchall()
+            staged_path: Optional[Path] = None
+            committed = False
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._refresh_active_generation(conn)
+                rows = conn.execute(
+                    "SELECT chunk_id, row_id FROM chunks WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchall()
+                if not rows:
+                    conn.execute(
+                        "DELETE FROM source_status WHERE doc_id = ?", (doc_id,)
+                    )
+                    conn.execute(
+                        "DELETE FROM documents WHERE doc_id = ?", (doc_id,)
+                    )
+                    conn.execute(
+                        "DELETE FROM document_hashes WHERE doc_id = ?", (doc_id,)
+                    )
+                    conn.commit()
+                    return 0
 
-            if not rows:
-                conn.execute(
-                    "DELETE FROM source_status WHERE doc_id = ?", (doc_id,)
-                )
+                row_ids = [
+                    int(row["row_id"]) for row in rows
+                    if row["row_id"] is not None
+                ]
+                if len(row_ids) != len(set(row_ids)):
+                    raise RuntimeError(
+                        "Document chunks share FAISS row IDs; refusing deletion."
+                    )
+
+                candidate = self.index
+                if row_ids:
+                    if candidate is None:
+                        raise RuntimeError("No FAISS index is loaded.")
+                    candidate = faiss.clone_index(candidate)
+                    removed = int(candidate.remove_ids(
+                        np.asarray(row_ids, dtype=np.int64)
+                    ))
+                    if removed != len(row_ids):
+                        raise RuntimeError(
+                            "FAISS did not remove every document vector; "
+                            "SQLite deletion was not committed."
+                        )
+                    staged_path, generation = self._stage_index_generation(candidate)
+
+                conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+                conn.execute("DELETE FROM source_status WHERE doc_id = ?", (doc_id,))
                 conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
                 conn.execute(
                     "DELETE FROM document_hashes WHERE doc_id = ?", (doc_id,)
                 )
+                if staged_path:
+                    self._set_active_generation(conn, staged_path, generation)
                 conn.commit()
-                return 0
-
-            chunk_ids = [r["chunk_id"] for r in rows]
-            row_ids = [r["row_id"] for r in rows if r["row_id"] is not None]
-
-            # Remove from FAISS (remove_ids by internal row ID)
-            if self.index is not None and row_ids:
-                try:
-                    self.index.remove_ids(np.array(row_ids, dtype=np.int64))
-                except Exception as e:
-                    logger.warning(f"FAISS remove_ids failed: {e}")
-
-            # Remove from ID map
-            for row_id in row_ids:
-                self._id_map.pop(int(row_id), None)
-
-            # Delete from SQLite
-            conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
-            conn.execute("DELETE FROM source_status WHERE doc_id = ?", (doc_id,))
-            conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
-            # Clean up document_hashes if no other doc uses this hash
-            conn.execute("DELETE FROM document_hashes WHERE doc_id = ?", (doc_id,))
-            conn.commit()
-
-            # Persist FAISS index
-            self._save_index()
-
-            logger.info(f"Deleted document {doc_id}: {len(chunk_ids)} chunks removed")
-            return len(chunk_ids)
+                committed = True
+                if staged_path:
+                    self._activate_generation(
+                        candidate, staged_path, generation, conn
+                    )
+                logger.info(
+                    "Deleted document %s: %s chunks removed", doc_id, len(rows)
+                )
+                return len(rows)
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                if staged_path and not committed:
+                    active_path, _ = self._active_index_state(conn)
+                    if active_path != staged_path:
+                        self._discard_staged_generation(staged_path)
+                raise
 
     def delete_chunk(self, chunk_id: str) -> bool:
         """Delete a single chunk by chunk_id."""
-        conn = self._get_db()
-        cursor = conn.execute(
-            "SELECT doc_id, row_id FROM chunks WHERE chunk_id = ?", (chunk_id,)
-        )
-        row = cursor.fetchone()
-        if not row:
-            return False
-
         with self._lock:
-            if self.index is not None and row["row_id"] is not None:
-                try:
-                    self.index.remove_ids(np.array([row["row_id"]], dtype=np.int64))
-                except Exception as e:
-                    logger.warning(f"FAISS remove_ids failed: {e}")
-            self._id_map.pop(int(row["row_id"]), None)
+            conn = self._get_db()
+            staged_path: Optional[Path] = None
+            committed = False
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._refresh_active_generation(conn)
+                row = conn.execute(
+                    "SELECT row_id FROM chunks WHERE chunk_id = ?", (chunk_id,)
+                ).fetchone()
+                if not row:
+                    conn.rollback()
+                    return False
 
-            conn.execute("DELETE FROM chunks WHERE chunk_id = ?", (chunk_id,))
-            conn.commit()
-            self._save_index()
-        return True
+                row_id = row["row_id"]
+                candidate = self.index
+                if row_id is not None:
+                    if candidate is None:
+                        raise RuntimeError("No FAISS index is loaded.")
+                    candidate = faiss.clone_index(candidate)
+                    removed = int(candidate.remove_ids(
+                        np.asarray([int(row_id)], dtype=np.int64)
+                    ))
+                    if removed != 1:
+                        raise RuntimeError(
+                            "FAISS did not remove the chunk vector; "
+                            "SQLite deletion was not committed."
+                        )
+                    staged_path, generation = self._stage_index_generation(candidate)
+
+                conn.execute("DELETE FROM chunks WHERE chunk_id = ?", (chunk_id,))
+                if staged_path:
+                    self._set_active_generation(conn, staged_path, generation)
+                conn.commit()
+                committed = True
+                if staged_path:
+                    self._activate_generation(
+                        candidate, staged_path, generation, conn
+                    )
+                return True
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                if staged_path and not committed:
+                    active_path, _ = self._active_index_state(conn)
+                    if active_path != staged_path:
+                        self._discard_staged_generation(staged_path)
+                raise
 
     # ------------------------------------------------------------------
     # Source enable/disable
@@ -1203,12 +1626,25 @@ class FAISSVectorStore:
         return results
 
     def get_chunks_for_document(self, doc_id: str) -> List[Dict[str, Any]]:
+        """Return a document's chunks in original document order.
+
+        Ordering keys:
+          1. ``page_number`` — PDF/PPTX chunk indices restart at 0 on every
+             page, so sorting by ``chunk_index`` alone interleaves pages
+             (page 1, page 2, page 1, ...). Page-less sources (txt, audio,
+             video, docx) coalesce to 0 and fall back to their global
+             ``chunk_index``.
+          2. ``chunk_index`` — position within the page/slide.
+          3. ``rowid`` — insertion order (text chunks are inserted before
+             image/OCR chunks of the same page).
+        """
         conn = self._get_db()
         cursor = conn.execute(
             """SELECT chunk_id, content, source_file, source_type,
                       page_number, chunk_index, start_char, end_char,
                       metadata, embedding_model
-               FROM chunks WHERE doc_id = ? ORDER BY chunk_index""",
+               FROM chunks WHERE doc_id = ?
+               ORDER BY COALESCE(page_number, 0), chunk_index, rowid""",
             (doc_id,),
         )
         results = []
@@ -1249,28 +1685,128 @@ class FAISSVectorStore:
         db_bak = backup_path / f"metadata_{ts}.db"
 
         with self._lock:
-            self._save_index()  # ensure index is up to date on disk
-            if self.index_path.exists():
-                shutil.copy2(str(self.index_path), str(index_bak))
-            if self.meta_db_path.exists():
-                shutil.copy2(str(self.meta_db_path), str(db_bak))
+            conn = self._get_db()
+            try:
+                self._refresh_active_generation(conn)
+                backup_conn = sqlite3.connect(str(db_bak))
+                try:
+                    conn.backup(backup_conn)
+                    active = backup_conn.execute(
+                        """SELECT active_index_path FROM vector_index_state
+                           WHERE singleton_id = 1"""
+                    ).fetchone()
+                    if not active:
+                        raise RuntimeError("Backup is missing its active index pointer.")
+                    active_path = Path(active[0]).resolve()
+                    if active_path.parent != self._base_index_path.parent:
+                        raise RuntimeError(
+                            "Backup active index path is outside the configured directory."
+                        )
+                    if not active_path.is_file():
+                        raise FileNotFoundError(
+                            f"Backup active FAISS generation is missing: {active_path}"
+                        )
+                    shutil.copy2(active_path, index_bak)
+                    backup_conn.execute(
+                        """UPDATE vector_index_state
+                           SET active_index_path = ? WHERE singleton_id = 1""",
+                        (str(index_bak.resolve()),),
+                    )
+                    backup_conn.commit()
+                finally:
+                    backup_conn.close()
+            except Exception:
+                if index_bak.exists():
+                    index_bak.unlink()
+                if db_bak.exists():
+                    db_bak.unlink()
+                raise
 
         logger.info(f"Backup created: {index_bak}, {db_bak}")
         return str(index_bak), str(db_bak)
 
     def restore(self, index_backup_path: str, db_backup_path: str) -> None:
-        """Restore from backup files. Replaces current index and DB."""
+        """Restore a consistent database/index pair through a staged generation."""
         with self._lock:
-            self._close()
+            source_index = Path(index_backup_path)
+            source_db = Path(db_backup_path)
+            if not source_index.is_file() or not source_db.is_file():
+                raise FileNotFoundError("Both backup files must exist to restore.")
 
-            if os.path.exists(index_backup_path):
-                shutil.copy2(index_backup_path, str(self.index_path))
-            if os.path.exists(db_backup_path):
-                shutil.copy2(db_backup_path, str(self.meta_db_path))
+            restored_index = faiss.read_index(str(source_index))
+            if restored_index.d != self.embedding_dim:
+                raise RuntimeError("Backup index dimension does not match this store.")
+            source_conn = sqlite3.connect(str(source_db))
+            source_conn.row_factory = sqlite3.Row
+            temp_db = self.meta_db_path.with_name(
+                f".{self.meta_db_path.name}.restore-{uuid.uuid4().hex}"
+            )
+            generation_path = self._base_index_path.with_name(
+                f"{self._base_index_path.stem}.generation-restore-"
+                f"{uuid.uuid4().hex}{self._base_index_path.suffix or '.bin'}"
+            )
+            replaced_db = False
+            try:
+                row_ids = [
+                    int(row["row_id"])
+                    for row in source_conn.execute(
+                        "SELECT row_id FROM chunks WHERE row_id IS NOT NULL"
+                    ).fetchall()
+                ]
+                if (
+                    len(row_ids) != len(set(row_ids))
+                    or set(row_ids) != self._faiss_row_ids(restored_index)
+                    or len(row_ids) != restored_index.ntotal
+                ):
+                    raise RuntimeError(
+                        "Backup FAISS index and SQLite chunks are inconsistent."
+                    )
+                shutil.copy2(source_index, generation_path)
+                temp_conn = sqlite3.connect(str(temp_db))
+                try:
+                    source_conn.backup(temp_conn)
+                    temp_conn.execute(
+                        """CREATE TABLE IF NOT EXISTS vector_index_state (
+                               singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                               active_index_path TEXT NOT NULL,
+                               generation INTEGER NOT NULL DEFAULT 0
+                           )"""
+                    )
+                    state = temp_conn.execute(
+                        """SELECT generation FROM vector_index_state
+                           WHERE singleton_id = 1"""
+                    ).fetchone()
+                    generation = int(state[0]) + 1 if state else 1
+                    temp_conn.execute(
+                        """INSERT INTO vector_index_state
+                               (singleton_id, active_index_path, generation)
+                           VALUES (1, ?, ?)
+                           ON CONFLICT(singleton_id) DO UPDATE SET
+                               active_index_path = excluded.active_index_path,
+                               generation = excluded.generation""",
+                        (str(generation_path), generation),
+                    )
+                    temp_conn.commit()
+                finally:
+                    temp_conn.close()
 
-            self._db = None
-            self._init_sqlite()
-            self._load_or_create_index()
+                source_conn.close()
+                self._close()
+                os.replace(temp_db, self.meta_db_path)
+                replaced_db = True
+                self._db = None
+                self._load_or_create_index()
+            except Exception:
+                if not replaced_db:
+                    self._discard_staged_generation(generation_path)
+                    if temp_db.exists():
+                        temp_db.unlink()
+                raise
+            finally:
+                try:
+                    source_conn.close()
+                except Exception:
+                    pass
 
         logger.info(f"Restored from backup: {index_backup_path}, {db_backup_path}")
 
@@ -1392,15 +1928,12 @@ class FAISSVectorStore:
             image = self.get_image(image_id)
             if not image:
                 return False
+            stored_path = self.get_image_stored_path(image_id)
+            if stored_path:
+                stored_path.unlink()
             conn = self._get_db()
             conn.execute("DELETE FROM images WHERE image_id = ?", (image_id,))
             conn.commit()
-            stored_path = self.get_image_stored_path(image_id)
-            if stored_path:
-                try:
-                    stored_path.unlink()
-                except OSError:
-                    pass
             return True
 
     # ------------------------------------------------------------------
@@ -1422,11 +1955,7 @@ class FAISSVectorStore:
             "id_map_entries": diagnostic["id_map_entries"],
             "orphaned_entries": diagnostic["orphaned_vectors"],
             "missing_vectors": diagnostic["missing_vectors"],
-            "consistent": (
-                diagnostic["faiss_vector_count"] == diagnostic["sqlite_chunk_count"]
-                and diagnostic["orphaned_vectors"] == 0
-                and diagnostic["missing_vectors"] == 0
-            ),
+            "consistent": diagnostic["vector_consistent"],
         }
 
     def diagnose_integrity(self) -> Dict[str, Any]:
@@ -1441,7 +1970,7 @@ class FAISSVectorStore:
           5. Index/model incompatibility.
           6. Unavailable original source content.
         """
-        from src.embeddings.embedding_generator import E5_MODEL_NAME, E5_DIMENSION
+        from src.embeddings.embedding_generator import E5_MODEL_NAME
 
         report: Dict[str, Any] = {
             "index_file_location": str(self.index_path),
@@ -1454,6 +1983,7 @@ class FAISSVectorStore:
             "id_map_entries": 0,
             "missing_vectors": 0,
             "orphaned_vectors": 0,
+            "vector_consistent": False,
             "duplicate_identifiers": [],
             "invalid_identifiers": [],
             "dimension_mismatch": False,
@@ -1487,18 +2017,25 @@ class FAISSVectorStore:
         # --- Embedding model / dimension info ---
         report["embedding_model_identifier"] = E5_MODEL_NAME
         report["stored_embedding_models"] = self.get_embedding_models()
-        try:
-            report["dimension_mismatch"] = E5_DIMENSION != self.embedding_dim
-        except Exception:
-            report["dimension_mismatch"] = False
+        report["dimension_mismatch"] = bool(
+            self.index is not None and self.index.d != self.embedding_dim
+        )
 
         # --- Row id comparison ---
+        with self._lock:
+            self._refresh_active_generation(conn)
+            faiss_count = self.index.ntotal if self.index else 0
+            report["faiss_vector_count"] = faiss_count
+            report["id_map_entries"] = len(self._id_map)
+            report["index_file_location"] = str(self.index_path)
+            report["index_file_exists"] = self.index_path.exists()
         sqlite_rows = conn.execute(
             "SELECT chunk_id, doc_id, row_id, content, course_id, embedding_model"
-            " FROM chunks WHERE row_id IS NOT NULL"
+            " FROM chunks"
         ).fetchall()
-        sqlite_row_ids = {row["row_id"] for row in sqlite_rows}
-        sqlite_by_row = {row["row_id"]: dict(row) for row in sqlite_rows}
+        non_null_rows = [row for row in sqlite_rows if row["row_id"] is not None]
+        sqlite_row_ids = {int(row["row_id"]) for row in non_null_rows}
+        sqlite_by_row = {int(row["row_id"]): dict(row) for row in non_null_rows}
 
         faiss_row_ids = self._faiss_row_ids()
         report["faiss_row_ids"] = sorted(faiss_row_ids)
@@ -1544,9 +2081,19 @@ class FAISSVectorStore:
                     "chunk_id": chunk_id,
                     "occurrences": count,
                 })
+        row_id_occurrences: Dict[int, int] = {}
+        for row in non_null_rows:
+            row_id = int(row["row_id"])
+            row_id_occurrences[row_id] = row_id_occurrences.get(row_id, 0) + 1
+        for row_id, count in row_id_occurrences.items():
+            if count > 1:
+                report["duplicate_identifiers"].append({
+                    "row_id": row_id,
+                    "occurrences": count,
+                })
         invalid = [
             row["chunk_id"] for row in sqlite_rows
-            if not row["chunk_id"] or not row["doc_id"]
+            if not row["chunk_id"] or not row["doc_id"] or row["row_id"] is None
         ]
         for chunk_id in invalid:
             if chunk_id not in report["invalid_identifiers"]:
@@ -1571,17 +2118,19 @@ class FAISSVectorStore:
             else:
                 detail["source_unavailable"] = False
 
-        # Consistency rule: no missing, no orphaned, no duplicates/invalid,
-        # no dimension mismatch, no model incompatibility.
-        report["consistent"] = (
+        report["vector_consistent"] = (
             faiss_count == sqlite_chunk_count
             and report["orphaned_vectors"] == 0
             and report["missing_vectors"] == 0
             and not report["duplicate_identifiers"]
             and not report["invalid_identifiers"]
             and not report["dimension_mismatch"]
-            and not report["index_model_incompatible"]
+            and all(row["row_id"] is not None for row in sqlite_rows)
             and not any(d["source_unavailable"] for d in report["missing_chunk_details"])
+        )
+        report["consistent"] = (
+            report["vector_consistent"]
+            and not report["index_model_incompatible"]
         )
 
         report["last_validation_status"] = (
@@ -1592,6 +2141,158 @@ class FAISSVectorStore:
     # ------------------------------------------------------------------
     # Safe recovery and reconciliation
     # ------------------------------------------------------------------
+    def _recover_missing_vectors_staged(
+        self, embedding_generator, recovery_report: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from src.embeddings.embedding_generator import E5_MODEL_NAME
+
+        conn = self._get_db()
+        staged_path: Optional[Path] = None
+        committed = False
+        with self._lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._refresh_active_generation(conn)
+                diagnostic = self.diagnose_integrity()
+                recovery_report["orphaned_vectors_detected"] = (
+                    diagnostic["orphaned_vectors"]
+                )
+                for orphan in diagnostic["orphan_chunk_details"]:
+                    recovery_report["skipped_vectors"].append({
+                        "row_id": orphan["row_id"],
+                        "reason": "orphaned_vector_not_automatically_deleted",
+                    })
+
+                candidate = faiss.clone_index(self.index)
+                vector_ids = self._faiss_row_ids(candidate)
+                sqlite_ids = {
+                    int(row["row_id"])
+                    for row in conn.execute(
+                        "SELECT row_id FROM chunks WHERE row_id IS NOT NULL"
+                    ).fetchall()
+                }
+                next_row_id = max(
+                    self._next_row_id,
+                    max(vector_ids | sqlite_ids, default=-1) + 1,
+                )
+                updates = []
+                details = []
+                for missing in diagnostic["missing_chunk_details"]:
+                    chunk_id = missing["chunk_id"]
+                    if missing["source_unavailable"]:
+                        recovery_report["skipped_vectors"].append({
+                            "chunk_id": chunk_id,
+                            "reason": "original_source_content_unavailable",
+                        })
+                        continue
+                    row = conn.execute(
+                        """SELECT chunk_id, doc_id, content, source_file, source_type,
+                                  page_number, chunk_index, start_char, end_char,
+                                  embedding_model, metadata, row_id, course_id
+                             FROM chunks WHERE chunk_id = ?""",
+                        (chunk_id,),
+                    ).fetchone()
+                    if not row or not (row["content"] or "").strip():
+                        recovery_report["skipped_vectors"].append({
+                            "chunk_id": chunk_id,
+                            "reason": (
+                                "chunk_no_longer_exists_in_sqlite"
+                                if not row else "empty_chunk_content"
+                            ),
+                        })
+                        continue
+                    try:
+                        embedded = embedding_generator.generate_embeddings(
+                            [self._row_to_chunk(row)]
+                        )
+                        if not embedded:
+                            recovery_report["skipped_vectors"].append({
+                                "chunk_id": chunk_id,
+                                "reason": "embedding_generation_returned_empty",
+                            })
+                            continue
+                        vector = np.asarray(
+                            embedded[0].embedding, dtype=np.float32
+                        ).reshape(1, -1)
+                        if vector.shape[1] != self.embedding_dim:
+                            raise ValueError(
+                                f"Embedding dimension {vector.shape[1]} does "
+                                f"not match {self.embedding_dim}."
+                            )
+                        faiss.normalize_L2(vector)
+                        row_id = (
+                            int(row["row_id"])
+                            if row["row_id"] is not None else next_row_id
+                        )
+                        if row["row_id"] is None:
+                            next_row_id += 1
+                        if row_id in vector_ids:
+                            recovery_report["skipped_vectors"].append({
+                                "chunk_id": chunk_id,
+                                "reason": "vector_already_present_in_faiss",
+                            })
+                            continue
+                        candidate.add_with_ids(
+                            vector, np.asarray([row_id], dtype=np.int64)
+                        )
+                        vector_ids.add(row_id)
+                        metadata = json.loads(row["metadata"] or "{}")
+                        metadata["course_id"] = row["course_id"]
+                        updates.append((
+                            row_id,
+                            E5_MODEL_NAME,
+                            json.dumps(metadata, ensure_ascii=False),
+                            chunk_id,
+                        ))
+                        details.append({
+                            "chunk_id": chunk_id,
+                            "doc_id": row["doc_id"],
+                            "course_id": row["course_id"],
+                            "row_id": row_id,
+                            "status": "recovered",
+                        })
+                    except Exception as error:
+                        recovery_report["errors"].append(
+                            f"Failed to embed chunk {chunk_id}: {error}"
+                        )
+                        recovery_report["skipped_vectors"].append({
+                            "chunk_id": chunk_id,
+                            "reason": f"embedding_error: {error}",
+                        })
+
+                if updates:
+                    staged_path, generation = self._stage_index_generation(candidate)
+                    conn.executemany(
+                        """UPDATE chunks SET row_id = ?, embedding_model = ?,
+                                  metadata = ? WHERE chunk_id = ?""",
+                        updates,
+                    )
+                    self._set_active_generation(conn, staged_path, generation)
+                conn.commit()
+                committed = True
+                if staged_path:
+                    self._activate_generation(
+                        candidate, staged_path, generation, conn
+                    )
+                recovery_report["recovered_vectors"] = len(updates)
+                recovery_report["details"] = details
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                if staged_path and not committed:
+                    active_path, _ = self._active_index_state(conn)
+                    if active_path != staged_path:
+                        self._discard_staged_generation(staged_path)
+                raise
+
+        post = self.diagnose_integrity()
+        recovery_report["consistent_after_recovery"] = post["consistent"]
+        recovery_report["missing_vectors_remaining"] = post["missing_vectors"]
+        recovery_report["orphaned_vectors_remaining"] = post["orphaned_vectors"]
+        recovery_report["faiss_vector_count"] = post["faiss_vector_count"]
+        recovery_report["sqlite_chunk_count"] = post["sqlite_chunk_count"]
+        return recovery_report
+
     def recover_index(self, embedding_generator) -> Dict[str, Any]:
         """Safely recover missing FAISS vectors from SQLite chunk metadata.
 
@@ -1637,6 +2338,10 @@ class FAISSVectorStore:
                 f"match FAISS index dimension {self.embedding_dim}."
             )
             return recovery_report
+
+        return self._recover_missing_vectors_staged(
+            embedding_generator, recovery_report
+        )
 
         # 2. Run the diagnostic to identify affected chunks.
         diagnostic = self.diagnose_integrity()
@@ -1804,6 +2509,7 @@ class FAISSVectorStore:
         timestamp_location: Optional[str] = None,
         embedding_model: Optional[str] = None,
         embedding_dimension: Optional[int] = None,
+        metadata: Optional[str] = None,
     ) -> str:
         """Insert or update a knowledge item in the persistent knowledge base.
 
@@ -1836,7 +2542,8 @@ class FAISSVectorStore:
                            processing_date = ?, last_updated_date = ?,
                            approval_status = ?, version = ?,
                            page_number = ?, timestamp_location = ?,
-                           embedding_model = ?, embedding_dimension = ?
+                           embedding_model = ?, embedding_dimension = ?,
+                           metadata = ?
                        WHERE knowledge_id = ?""",
                     (
                         source_id, course_id, owner_user_id,
@@ -1847,6 +2554,7 @@ class FAISSVectorStore:
                         approval_status, next_version,
                         page_number, timestamp_location,
                         embedding_model, embedding_dimension,
+                        metadata,
                         knowledge_id,
                     ),
                 )
@@ -1859,9 +2567,9 @@ class FAISSVectorStore:
                         creation_date, processing_date, last_updated_date,
                         approval_status, version, page_number,
                         timestamp_location, embedding_model,
-                        embedding_dimension)
+                        embedding_dimension, metadata)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                               ?, ?, ?, ?, ?)""",
+                               ?, ?, ?, ?, ?, ?)""",
                     (
                         knowledge_id, source_id, course_id, owner_user_id,
                         source_type, original_file_id, file_name,
@@ -1870,6 +2578,7 @@ class FAISSVectorStore:
                         approval_status, version, page_number,
                         timestamp_location, embedding_model,
                         embedding_dimension,
+                        metadata,
                     ),
                 )
             conn.commit()
@@ -2034,7 +2743,6 @@ class FAISSVectorStore:
 
     def __del__(self):
         try:
-            self._save_index()
             self._close()
         except Exception:
             pass

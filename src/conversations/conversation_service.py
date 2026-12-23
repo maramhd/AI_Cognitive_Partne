@@ -228,6 +228,51 @@ class ConversationService:
                 code="conversation_update_failed",
             ) from exc
 
+    def update_conversation_sources(
+        self,
+        conversation_id: str,
+        student_id: str,
+        course_id: str,
+        selected_source_ids: List[str],
+    ) -> bool:
+        """Persist the source selection scoped to one conversation.
+
+        The workspace calls this whenever the user changes which sources are
+        checked, and restores the selection when the conversation is reopened
+        so each conversation keeps discussing the same sources.
+        """
+        if not self.conversation_belongs_to(conversation_id, student_id, course_id):
+            raise AuthorizationError(
+                "Conversation not found or not accessible.",
+                code="conversation_not_found",
+            )
+        try:
+            payload = json.dumps([str(s) for s in (selected_source_ids or [])])
+            with connect(self.db_path) as conn:
+                cursor = conn.execute(
+                    """UPDATE conversations
+                       SET selected_source_ids = ?, updated_at = ?
+                       WHERE conversation_id = ? AND student_id = ? AND course_id = ?""",
+                    (
+                        payload,
+                        _dt.datetime.now().isoformat(),
+                        conversation_id,
+                        student_id,
+                        course_id,
+                    ),
+                )
+                return cursor.rowcount == 1
+        except AuthorizationError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "Error updating sources for conversation %s: %s", conversation_id, exc
+            )
+            raise DatabaseError(
+                "Could not update conversation sources.",
+                code="conversation_sources_update_failed",
+            ) from exc
+
     def delete_conversation(
         self,
         conversation_id: str,

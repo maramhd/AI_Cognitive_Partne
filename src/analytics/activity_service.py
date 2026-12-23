@@ -28,6 +28,10 @@ ALLOWED_ACTIVITY_TYPES = frozenset(
         "assignment_view",
         "submission",
         "quiz_attempt",
+        # Learning-tool activity (participation only - never mastery).
+        "flashcard_review",
+        "studio_tool",
+        "audio_explanation",
     }
 )
 
@@ -144,6 +148,52 @@ def record_activity(
         return activity_id
     finally:
         _close_connection(conn, owns_connection)
+
+
+def get_latest_video_watch_seconds(
+    db_path: Union[str, sqlite3.Connection],
+    student_id: str,
+    course_id: str,
+    doc_id: str,
+) -> int:
+    """Return the most recently saved watch position for one video material.
+
+    The value is read from ``video_watch_seconds`` events and returned in
+    seconds. Returns ``0`` when nothing has been saved for this material yet.
+    The lookup is scoped to one student and course, so restoring a position
+    never leaks another learner's progress.
+    """
+    if not student_id or not course_id or not doc_id:
+        return 0
+    conn, owns_connection = _open_connection(db_path)
+    try:
+        conn.execute(_CREATE_TABLE_SQL)
+        rows = conn.execute(
+            """SELECT activity_data
+               FROM student_learning_activity
+               WHERE student_id = ? AND course_id = ?
+                 AND activity_type = 'video_watch_seconds'
+               ORDER BY recorded_at DESC, rowid DESC
+               LIMIT 200""",
+            (student_id, course_id),
+        ).fetchall()
+    finally:
+        _close_connection(conn, owns_connection)
+
+    for row in rows:
+        try:
+            payload = json.loads(row["activity_data"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if str(payload.get("doc_id") or payload.get("source_id") or "") != doc_id:
+            continue
+        try:
+            return max(0, int(payload.get("watch_seconds") or 0))
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 def get_activity_summary(

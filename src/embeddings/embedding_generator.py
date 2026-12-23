@@ -6,7 +6,9 @@ Primary model: intfloat/multilingual-e5-small (384-dim, multilingual).
   - Queries are prefixed with "query: "
   - Stored under E5_MODEL_DIR (project-local models/embeddings by default)
 
-Fallback: fastembed BAAI/bge-small-en-v1.5 (if E5 model unavailable).
+Fallback: a multilingual ONNX model via FastEmbed when the E5 runtime is unavailable.
+The FastEmbed model cache defaults to ``models/embeddings/fastembed`` under the
+project root; application startup pins it there to keep downloads off C:.
 
 All embedding generation is local. No external API calls.
 """
@@ -38,6 +40,10 @@ E5_DIMENSION = 384
 # Fallback model
 BGE_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 BGE_DIMENSION = 384
+MULTILINGUAL_FASTEMBED_MODEL = (
+    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+)
+_DEFAULT_FASTEMBED_CACHE_DIR = _PROJECT_ROOT / "models" / "embeddings" / "fastembed"
 
 
 @dataclass
@@ -68,7 +74,7 @@ class EmbeddingGenerator:
     Unified embedding generator.
 
     Uses multilingual-e5-small (transformers) by default.
-    Falls back to fastembed BAAI/bge-small-en-v1.5 if E5 is unavailable.
+    Falls back to a real multilingual FastEmbed ONNX model if E5 is unavailable.
     """
 
     def __init__(self, model_name: Optional[str] = None):
@@ -82,15 +88,30 @@ class EmbeddingGenerator:
         requested = model_name or os.getenv("EMBEDDING_MODEL")
         requested_name = requested.lower() if requested else ""
 
-        if requested and "e5" in requested_name:
+        if requested and (
+            "hash" in requested_name or "deterministic" in requested_name
+        ):
+            self._init_hash_fallback()
+        elif requested and "e5" in requested_name:
             if not self._init_e5():
-                self._init_bge(BGE_MODEL_NAME)
+                if not self._init_fastembed(MULTILINGUAL_FASTEMBED_MODEL):
+                    raise RuntimeError(
+                        "The configured E5 embedding model is unavailable and "
+                        "the multilingual FastEmbed model could not be loaded. "
+                        "Configure a local embedding model before using RAG."
+                    )
         elif requested and "bge" in requested_name:
-            self._init_bge(requested)
+            if not self._init_fastembed(requested):
+                raise RuntimeError(f"Could not load embedding model: {requested}")
+        elif requested and "paraphrase-multilingual-minilm" in requested_name:
+            if not self._init_fastembed(requested):
+                raise RuntimeError(f"Could not load embedding model: {requested}")
         else:
-            # Default: try E5 first, then fall back to BGE, then a deterministic safe fallback.
+            # Unconfigured developer/test environments can still use the
+            # deterministic fallback. Normal application startup sets an
+            # explicit multilingual model and fails visibly if it is missing.
             if not self._init_e5():
-                if not self._init_bge(BGE_MODEL_NAME):
+                if not self._init_fastembed(MULTILINGUAL_FASTEMBED_MODEL):
                     self._init_hash_fallback()
 
         if self._backend == "unknown":
@@ -128,25 +149,38 @@ class EmbeddingGenerator:
             return False
 
     # ------------------------------------------------------------------
-    # BGE backend (fastembed)
+    # ONNX backend (fastembed)
     # ------------------------------------------------------------------
-    def _init_bge(self, model_name: str) -> bool:
-        """Initialize BGE via fastembed. Returns True on success."""
+    def _init_fastembed(self, model_name: str) -> bool:
+        """Initialize a FastEmbed model from its project-local H: cache."""
         try:
             from fastembed import TextEmbedding
 
-            logger.info(f"Loading BGE embedding model: {model_name}")
-            self._fastembed_model = TextEmbedding(model_name=model_name)
+            cache_dir = os.getenv(
+                "FASTEMBED_CACHE_PATH", str(_DEFAULT_FASTEMBED_CACHE_DIR)
+            )
+            Path(cache_dir).mkdir(parents=True, exist_ok=True)
+            logger.info(
+                "Loading FastEmbed model %s from cache %s", model_name, cache_dir
+            )
+            self._fastembed_model = TextEmbedding(
+                model_name=model_name,
+                cache_dir=cache_dir,
+            )
             sample = list(self._fastembed_model.embed(["test"]))[0]
             self.embedding_dim = len(sample)
 
-            self._backend = "bge"
+            self._backend = "fastembed"
             self.embedding_model = model_name
-            logger.info(f"BGE model loaded. Dimension: {self.embedding_dim}")
+            logger.info(
+                "FastEmbed model loaded: %s (%s dimensions)",
+                model_name,
+                self.embedding_dim,
+            )
             return True
 
         except Exception as e:
-            logger.error(f"Failed to load BGE model: {e}")
+            logger.error("Failed to load FastEmbed model %s: %s", model_name, e)
             self._fastembed_model = None
             return False
 
@@ -169,8 +203,8 @@ class EmbeddingGenerator:
         embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=1)
         return embeddings.numpy().astype(np.float32)
 
-    def _bge_embed(self, texts: List[str]) -> np.ndarray:
-        """Generate BGE embeddings via fastembed."""
+    def _fastembed_embed(self, texts: List[str]) -> np.ndarray:
+        """Generate ONNX embeddings via FastEmbed."""
         embeddings = list(self._fastembed_model.embed(texts))
         return np.array(embeddings, dtype=np.float32)
 
@@ -216,8 +250,8 @@ class EmbeddingGenerator:
 
             if self._backend == "e5":
                 embeddings = self._e5_embed(texts, prefix="passage: ")
-            elif self._backend == "bge":
-                embeddings = self._bge_embed(texts)
+            elif self._backend == "fastembed":
+                embeddings = self._fastembed_embed(texts)
             else:
                 embeddings = self._hash_embed(texts)
 
@@ -241,8 +275,8 @@ class EmbeddingGenerator:
         if self._backend == "e5":
             embedding = self._e5_embed([query_text], prefix="query: ")
             return embedding[0]
-        elif self._backend == "bge":
-            embedding = self._bge_embed([query_text])
+        elif self._backend == "fastembed":
+            embedding = self._fastembed_embed([query_text])
             return embedding[0]
         else:
             embedding = self._hash_embed([query_text])

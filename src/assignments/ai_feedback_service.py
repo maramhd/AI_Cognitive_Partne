@@ -258,7 +258,7 @@ class AiFeedbackService:
     def _extract_submission_text(
         self, submission_id: str, submission: Dict[str, Any]
     ) -> str:
-        """Decode the stored submission file, falling back to metadata."""
+        """Extract real text from the stored submission, falling back to metadata."""
         text = ""
         try:
             file_info: Optional[Tuple[str, bytes]] = (
@@ -269,11 +269,36 @@ class AiFeedbackService:
             file_info = None
 
         if file_info:
-            _filename, content = file_info
-            if isinstance(content, (bytes, bytearray)):
-                text = bytes(content).decode("utf-8", errors="replace")
-            elif isinstance(content, str):
-                text = content
+            filename, content = file_info
+            try:
+                import tempfile
+                from pathlib import Path
+                from src.document_processing.unified_processor import UnifiedDocumentProcessor
+
+                suffix = Path(str(filename)).suffix.lower()
+                if suffix and isinstance(content, (bytes, bytearray)):
+                    with tempfile.NamedTemporaryFile(
+                        suffix=suffix, delete=False
+                    ) as temp_file:
+                        temp_file.write(bytes(content))
+                        temp_path = temp_file.name
+                    try:
+                        chunks = UnifiedDocumentProcessor().process_document(temp_path)
+                        text = "\n\n".join(
+                            chunk.content.strip()
+                            for chunk in chunks
+                            if getattr(chunk, "content", "").strip()
+                        )
+                    finally:
+                        Path(temp_path).unlink(missing_ok=True)
+                elif isinstance(content, str):
+                    text = content
+            except Exception as exc:
+                logger.warning(
+                    "Submission content extraction failed for %s: %s",
+                    filename,
+                    exc,
+                )
 
         text = text.strip()
         if not text:

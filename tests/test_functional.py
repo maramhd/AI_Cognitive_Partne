@@ -6,6 +6,8 @@ Tests demo initialization, authentication, and assignment service.
 import sys
 import os
 import hashlib
+import pytest
+import demo_db_manager
 
 _PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJECT_ROOT)
@@ -20,6 +22,18 @@ from demo_db_manager import (
 )
 from src.security.user_manager import authenticate_user, create_user, get_user_by_username
 from src.assignments.assignment_service import AssignmentService
+
+
+@pytest.fixture(autouse=True)
+def isolate_legacy_demo_tests(tmp_path, monkeypatch):
+    """Never let legacy demo tests touch the project's retained data/demo."""
+    demo_dir = tmp_path / "legacy-demo-test"
+    monkeypatch.setattr(demo_db_manager, "DEMO_DATA_DIR", demo_dir)
+    monkeypatch.setattr(demo_db_manager, "DEMO_DB_PATH", demo_dir / "local_memory_demo.db")
+    monkeypatch.setattr(demo_db_manager, "DEMO_FAISS_PATH", demo_dir / "faiss_index_demo.bin")
+    monkeypatch.setattr(sys.modules[__name__], "DEMO_DB_PATH", demo_dir / "local_memory_demo.db")
+    result = demo_db_manager.initialize_demo_data()
+    assert result["status"] == "success", result["errors"]
 
 
 def test_demo_initialization():

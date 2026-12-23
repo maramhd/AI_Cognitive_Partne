@@ -37,8 +37,7 @@ DEMO_DATA_DIR = Path(
 DEMO_DB_PATH = DEMO_DATA_DIR / "local_memory_demo.db"
 DEMO_FAISS_PATH = DEMO_DATA_DIR / "faiss_index_demo.bin"
 
-# Ensure demo directory exists
-DEMO_DATA_DIR.mkdir(parents=True, exist_ok=True)
+# Legacy Demo paths are inert unless an explicit legacy initializer is called.
 
 # ---------------------------------------------------------------------------
 # Demo credentials
@@ -415,6 +414,7 @@ def initialize_demo_data() -> Dict[str, Any]:
     }
 
     try:
+        DEMO_DATA_DIR.mkdir(parents=True, exist_ok=True)
         conn = get_demo_connection()
 
         # Create demo users
@@ -496,18 +496,15 @@ def initialize_demo_data() -> Dict[str, Any]:
         conn.commit()
         conn.close()
 
-        # Initialize empty demo FAISS index if not exists
+        # Initialize an empty demo FAISS index if not exists.
+        # Never copy the production index: demo SQLite metadata is intentionally
+        # separate, so a copied index would contain vectors with no demo chunks.
         if not DEMO_FAISS_PATH.exists():
-            # Copy production index as a starting template, or create empty
-            prod_index = _PROJECT_ROOT / "data" / "faiss_index.bin"
-            if prod_index.exists():
-                shutil.copy2(str(prod_index), str(DEMO_FAISS_PATH))
-            else:
-                # Create empty FAISS index
-                import faiss
-                index = faiss.IndexFlatIP(384)
-                index = faiss.IndexIDMap2(index)
-                faiss.write_index(index, str(DEMO_FAISS_PATH))
+            import faiss
+
+            index = faiss.IndexFlatIP(384)
+            index = faiss.IndexIDMap2(index)
+            faiss.write_index(index, str(DEMO_FAISS_PATH))
 
         result["status"] = "success"
         return result

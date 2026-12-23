@@ -29,11 +29,28 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 # Evidence types that carry correctness information (score / pass-fail).
-CORRECTNESS_TYPES = {"submission_grade", "test_score"}
+# ``quiz_score`` is practice-level correctness (auto-graded practice quiz);
+# it is clearly typed in the evidence ledger so it is never confused with
+# an instructor grade. ``submission_grade`` and ``test_score`` remain the
+# graded signals.
+CORRECTNESS_TYPES = {"submission_grade", "test_score", "quiz_score"}
+
+# Evidence types that can *confirm* mastery. Practice quizzes are retriable
+# and self-paced, so they may indicate developing/needs_support but never
+# confirm ``mastered`` on their own (unequal evidential weight by design).
+MASTERY_BEARING_TYPES = {"submission_grade", "test_score"}
+
+# Evidence types that are supplementary (interpreted, never graded).
+SUPPLEMENTARY_TYPES = {
+    "chat_question", "student_explanation", "audio_explanation",
+    "submission_ungraded", "ai_preliminary", "activity",
+}
 
 _MAX_CHAT_QUESTIONS = 200
 _MAX_SUBMISSIONS = 50
 _MAX_ACTIVITY_EVENTS = 100
+_MAX_QUIZ_ATTEMPTS = 50
+_MAX_AUDIO_RECORDINGS = 50
 _EXCERPT_CHARS = 400
 
 
@@ -64,7 +81,7 @@ def _safe_rows(db_path: str, sql: str, params: tuple) -> List[Dict[str, Any]]:
 def _collect_chat_questions(db_path: str, student_id: str, course_id: str) -> List[Dict[str, Any]]:
     rows = _safe_rows(
         db_path,
-        """SELECT m.message_id, m.content, m.timestamp, m.sources_used
+        """SELECT m.message_id, m.content, m.timestamp, m.sources_used, m.metadata
            FROM conversation_messages m
            JOIN conversations c ON c.conversation_id = m.conversation_id
            WHERE c.student_id = ? AND c.course_id = ? AND m.role = 'user'
@@ -89,14 +106,47 @@ def _collect_chat_questions(db_path: str, student_id: str, course_id: str) -> Li
                             sources.append(str(entry))
             except Exception:
                 pass
+        # Interaction metadata written by guided learning (concept match,
+        # behaviour flags). Optional: older rows simply have no metadata.
+        interaction: Dict[str, Any] = {}
+        meta_raw = row.get("metadata")
+        if meta_raw:
+            try:
+                parsed_meta = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
+                if isinstance(parsed_meta, dict):
+                    student_flags = parsed_meta.get("student") or {}
+                    interaction = {
+                        k: student_flags.get(k)
+                        for k in ("provides_explanation", "demonstrates_application",
+                                  "revised_answer")
+                        if student_flags.get(k)
+                    }
+                    if parsed_meta.get("concept_name"):
+                        interaction["concept_name"] = parsed_meta["concept_name"]
+            except Exception:
+                pass
+        meta: Dict[str, Any] = {"sources": sources}
+        meta.update(interaction)
         items.append({
             "type": "chat_question",
             "timestamp": row.get("timestamp") or "",
             "text": _excerpt(row.get("content")),
             "score": None,
             "correctness": False,
-            "meta": {"sources": sources},
+            "meta": meta,
         })
+        # A student message that demonstrates an explanation is recorded as
+        # a separate supplementary evidence item (never graded).
+        if interaction.get("provides_explanation"):
+            items.append({
+                "type": "student_explanation",
+                "timestamp": row.get("timestamp") or "",
+                "text": _excerpt(row.get("content")),
+                "score": None,
+                "correctness": False,
+                "meta": {"sources": sources,
+                         "concept_name": interaction.get("concept_name", "")},
+            })
     return items
 
 
@@ -145,14 +195,24 @@ def _collect_activity(db_path: str, student_id: str, course_id: str) -> List[Dic
 
 
 def _collect_submissions(db_path: str, student_id: str, course_id: str) -> List[Dict[str, Any]]:
+    from src.assignments.assignment_service import ensure_assignment_concept_tables
+    ensure_assignment_concept_tables(db_path)
     rows = _safe_rows(
         db_path,
-        """SELECT s.submission_id, s.filename, s.submitted_at, s.status,
+        """SELECT s.submission_id, s.filename, s.submitted_at, s.status, s.metadata,
                   a.title AS assignment_title,
-                  g.final_score, g.written_feedback, g.reviewed_at
+                  g.final_score, g.written_feedback, g.reviewed_at,
+                  l.concept_id AS linked_concept_id,
+                  c.concept_name AS linked_concept_name,
+                  COALESCE(cc.learning_criterion, '') AS linked_learning_criterion
            FROM student_submissions s
            JOIN assignments a ON a.assignment_id = s.assignment_id
            LEFT JOIN instructor_final_grades g ON g.submission_id = s.submission_id
+           LEFT JOIN assignment_concept_links l ON l.assignment_id = a.assignment_id
+           LEFT JOIN course_concepts c
+             ON c.concept_id = l.concept_id AND c.course_id = a.course_id
+           LEFT JOIN course_concept_criteria cc
+             ON cc.concept_id = c.concept_id AND cc.course_id = c.course_id
            WHERE s.student_id = ? AND a.course_id = ?
            ORDER BY s.submitted_at ASC
            LIMIT ?""",
@@ -162,6 +222,15 @@ def _collect_submissions(db_path: str, student_id: str, course_id: str) -> List[
     for row in rows:
         graded = row.get("final_score") is not None
         title = row.get("assignment_title") or row.get("filename") or "assignment"
+        submission_meta: Dict[str, Any] = {}
+        raw_meta = row.get("metadata")
+        if raw_meta:
+            try:
+                parsed_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+                if isinstance(parsed_meta, dict):
+                    submission_meta = parsed_meta
+            except Exception:
+                submission_meta = {}
         if graded:
             items.append({
                 "type": "submission_grade",
@@ -172,7 +241,14 @@ def _collect_submissions(db_path: str, student_id: str, course_id: str) -> List[
                 ),
                 "score": float(row.get("final_score")),
                 "correctness": True,
-                "meta": {"assignment": title, "filename": row.get("filename") or ""},
+                "meta": {
+                    "assignment": title,
+                    "filename": row.get("filename") or "",
+                    "concept_id": submission_meta.get("concept_id") or row.get("linked_concept_id"),
+                    "concept_name": submission_meta.get("concept_name") or row.get("linked_concept_name"),
+                    "learning_criterion": submission_meta.get("learning_criterion") or row.get("linked_learning_criterion"),
+                    "source": submission_meta.get("source"),
+                },
             })
         else:
             items.append({
@@ -181,7 +257,14 @@ def _collect_submissions(db_path: str, student_id: str, course_id: str) -> List[
                 "text": _excerpt(f"{title} submitted ({row.get('status') or 'submitted'})"),
                 "score": None,
                 "correctness": False,
-                "meta": {"assignment": title, "filename": row.get("filename") or ""},
+                "meta": {
+                    "assignment": title,
+                    "filename": row.get("filename") or "",
+                    "concept_id": submission_meta.get("concept_id") or row.get("linked_concept_id"),
+                    "concept_name": submission_meta.get("concept_name") or row.get("linked_concept_name"),
+                    "learning_criterion": submission_meta.get("learning_criterion") or row.get("linked_learning_criterion"),
+                    "source": submission_meta.get("source"),
+                },
             })
     return items
 
@@ -245,6 +328,98 @@ def _collect_test_scores(db_path: str, student_id: str, course_id: str) -> List[
     return items
 
 
+def _collect_quiz_attempts(db_path: str, student_id: str, course_id: str) -> List[Dict[str, Any]]:
+    """Practice-quiz attempts as correctness-bearing (but practice-level) evidence.
+
+    One evidence item per attempt: score = percent of auto-graded questions
+    correct. Attempts with zero gradeable questions are recorded without a
+    score (submitted, not graded - never guessed).
+    """
+    rows = _safe_rows(
+        db_path,
+        """SELECT attempt_id, quiz_title, question_count, correct_count,
+                  graded_count, created_at
+           FROM student_quiz_attempts
+           WHERE student_id = ? AND course_id = ?
+           ORDER BY created_at ASC
+           LIMIT ?""",
+        (student_id, course_id, _MAX_QUIZ_ATTEMPTS),
+    )
+    items: List[Dict[str, Any]] = []
+    for row in rows:
+        graded = int(row.get("graded_count") or 0)
+        title = row.get("quiz_title") or "practice quiz"
+        if graded > 0:
+            percent = round(
+                int(row.get("correct_count") or 0) / graded * 100.0, 1
+            )
+            items.append({
+                "type": "quiz_score",
+                "timestamp": row.get("created_at") or "",
+                "text": _excerpt(
+                    f"Practice quiz \"{title}\": {int(row.get('correct_count') or 0)}"
+                    f"/{graded} correct ({percent}%). Practice activity, "
+                    "not an instructor grade."
+                ),
+                "score": percent,
+                "correctness": True,
+                "meta": {"quiz_title": title,
+                         "attempt_id": row.get("attempt_id"),
+                         "practice": True},
+            })
+        else:
+            items.append({
+                "type": "quiz_response",
+                "timestamp": row.get("created_at") or "",
+                "text": _excerpt(
+                    f"Practice quiz \"{title}\" submitted "
+                    f"({int(row.get('question_count') or 0)} questions, "
+                    "no auto-gradable items)."
+                ),
+                "score": None,
+                "correctness": False,
+                "meta": {"quiz_title": title,
+                         "attempt_id": row.get("attempt_id"),
+                         "practice": True},
+            })
+    return items
+
+
+def _collect_audio_explanations(db_path: str, student_id: str, course_id: str) -> List[Dict[str, Any]]:
+    """Student audio recordings that have a transcript.
+
+    Oral explanations are supplementary evidence: the transcript text is
+    available for concept keyword matching, but no score is assigned -
+    pronunciation and fluency are never assessed as knowledge.
+    """
+    rows = _safe_rows(
+        db_path,
+        """SELECT recording_id, filename, transcript, created_at
+           FROM audio_recordings
+           WHERE student_id = ? AND course_id = ?
+             AND transcript IS NOT NULL AND TRIM(transcript) != ''
+           ORDER BY created_at ASC
+           LIMIT ?""",
+        (student_id, course_id, _MAX_AUDIO_RECORDINGS),
+    )
+    items: List[Dict[str, Any]] = []
+    for row in rows:
+        items.append({
+            "type": "audio_explanation",
+            "timestamp": row.get("created_at") or "",
+            "text": _excerpt(
+                f"Oral explanation \"{row.get('filename') or 'recording'}\": "
+                f"{row.get('transcript') or ''}"
+            ),
+            "score": None,
+            "correctness": False,
+            "meta": {"recording_id": row.get("recording_id"),
+                     "filename": row.get("filename") or "",
+                     "supplementary": True},
+        })
+    return items
+
+
 def _sort_key(item: Dict[str, Any]) -> tuple:
     ts = str(item.get("timestamp") or "9999-12-31T23:59:59")
     return (ts, str(item.get("type")), str(item.get("text")))
@@ -268,6 +443,8 @@ def collect_student_evidence(db_path: str, student_id: str, course_id: str) -> D
     evidence.extend(_collect_submissions(db_path, student_id, course_id))
     evidence.extend(_collect_ai_preliminary(db_path, student_id, course_id))
     evidence.extend(_collect_test_scores(db_path, student_id, course_id))
+    evidence.extend(_collect_quiz_attempts(db_path, student_id, course_id))
+    evidence.extend(_collect_audio_explanations(db_path, student_id, course_id))
     evidence.extend(_collect_activity(db_path, student_id, course_id))
 
     evidence.sort(key=_sort_key)
@@ -294,7 +471,8 @@ def collect_student_evidence(db_path: str, student_id: str, course_id: str) -> D
         missing.append("pre_post_scores")
     if not any(k.startswith("activity") or k == "activity" for k in counts):
         missing.append("activity_log")
-    missing.append("quiz_results")        # not implemented in the app yet
+    if counts.get("quiz_score", 0) == 0 and counts.get("quiz_response", 0) == 0:
+        missing.append("quiz_results")
     missing.append("hint_requests")       # not implemented in the app yet
 
     return {

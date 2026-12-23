@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
-from src.generation.rag import RAGGenerator
+from src.generation.rag import RAGGenerator, ensure_response_has_citations
 from src.llm.local_llm import LLMResponse
 
 ACTIVE_MODEL = "intfloat/multilingual-e5-small"
@@ -199,6 +199,32 @@ def test_citation_accuracy_detects_an_invalid_reference() -> None:
 
     assert "[7]" in result.response
     assert result.invalid_citations == [7]
+
+
+def test_missing_inline_citation_gets_retrieved_source_references() -> None:
+    case = GOLDEN_CASES[0]
+    result, _embeddings, _store, _llm = _run_case(
+        case, answer="The passing grade is 70 percent."
+    )
+
+    assert result.response.endswith("Sources: [1]")
+    assert result.invalid_citations == []
+
+
+def test_valid_inline_citation_does_not_get_a_duplicate_source_footer() -> None:
+    sources = [{"reference": "[1]"}, {"reference": "[2]"}]
+
+    assert ensure_response_has_citations(
+        "The answer is supported [2].", sources
+    ) == "The answer is supported [2]."
+
+
+def test_missing_citation_footer_uses_the_student_query_language() -> None:
+    sources = [{"reference": "[1]"}]
+
+    assert ensure_response_has_citations(
+        "الإجابة موجودة في المادة.", sources, "ما الإجابة؟"
+    ).endswith("المصادر: [1]")
 
 
 def test_relevance_retrieval_uses_query_and_course_id() -> None:

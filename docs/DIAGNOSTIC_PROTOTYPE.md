@@ -34,7 +34,7 @@ New modules:
 
 | File | Responsibility |
 |---|---|
-| `src/assessment/concept_map_service.py` | teacher-defined `course_concepts` table (CRUD) |
+| `src/assessment/concept_map_service.py` | teacher-defined concepts and learning criteria |
 | `src/assessment/evidence_collector.py` | read-only collection of existing evidence → `EV-n` ids |
 | `src/assessment/diagnostic_service.py` | rule baseline, optional LLM refinement, validation, EN/RU templates, report storage |
 | `ui/concept_map_panel.py` | shared concept-map editor (Course Management tab + report page) |
@@ -50,7 +50,10 @@ Two new tables, created lazily with `CREATE TABLE IF NOT EXISTS`
 (no existing table or row is modified):
 
 - `course_concepts(concept_id, course_id, lecture_label, concept_name, keywords, sort_order, created_by, created_at)`
+- `course_concept_criteria(concept_id, course_id, learning_criterion)`
 - `student_diagnostic_reports(report_id, course_id, student_id, report_language, method, report_json, generated_at, teacher_review_status, teacher_notes, reviewed_by, reviewed_at)`
+- `student_concept_reviews` (append-only per-concept decisions)
+- `student_report_review_history` (append-only overall report decisions)
 
 ## 3. Methodology (hybrid, explainable)
 
@@ -58,18 +61,22 @@ Two new tables, created lazily with `CREATE TABLE IF NOT EXISTS`
    keywords. Manual, because it is free, reviewable and deterministic.
 2. **Evidence collection** – read-only queries over tables the app already
    writes. Every item gets an id (`EV-1`, …) so any conclusion can be traced.
-3. **Rule baseline** – keyword match evidence → concept; score bands on
-   *correctness-bearing* evidence only:
-   `mastered ≥ 80`, `developing 60–79`, `needs_support < 60`,
-   otherwise `insufficient_evidence`. Questions and activity show
-   participation, never mastery.
-4. **Optional LLM refinement** – one `qwen3:1.7b` call with teacher guidance,
-   the evidence list and the baseline. Output uses English section labels
-   (stable parsing) with the body written in the requested language.
-5. **Validation guardrails** – unknown evidence ids are dropped, a concept
-   line with no surviving citation falls back to the rule baseline, and
-   `mastered` is only accepted when a cited graded item is at or above the
-   mastery band.
+3. **Rule baseline** – teacher-entered concept names/keywords match evidence
+   text and metadata; unmapped evidence is not forced onto a concept. The
+   *highest mapped scored result* determines status:
+   `mastered ≥ 80`, `developing ≥ 60 and < 80`, `needs_support < 60`,
+   otherwise `insufficient_evidence`. Practice quizzes are capped at
+   `developing`; chat, video/file views, and activity never prove mastery or
+   weakness. Mixed score bands are shown explicitly and lower confidence.
+4. **Optional LLM interpretation** – one `qwen3:1.7b` call with teacher
+   guidance, the evidence list and the baseline. Any model status is shown as
+   a non-authoritative suggestion; it cannot change the deterministic status.
+5. **Validation guardrails** – an LLM citation must exist and already be
+   matched to that concept. Unknown or cross-concept evidence is ignored.
+
+The report includes the exact active teacher-prompt ID and timestamp. Each
+regeneration creates a new report; previous reports and teacher decisions
+remain available in append-only review history.
 6. **Offline fallback** – if the model is unavailable or errors, the
    deterministic report is produced unchanged (`method = rules_only`).
 
@@ -136,7 +143,11 @@ Run: `.\.venv\Scripts\python.exe -m pytest tests/test_diagnostic_prototype.py -q
   pairs are structured facts.
 - Pre/post scores are course-level and are therefore never attributed to a
   single concept.
-- One grade per concept is common, so confidence rarely reaches "High".
+- Confidence uses the number/type of mapped evidence, is lowered for mixed
+  scored bands, and does not automatically discount old evidence; timestamps
+  remain visible for teacher review.
+- Statuses use the highest matching score, not an average. Conflicting scores
+  are surfaced explicitly instead of being hidden in an average.
 
 ## 8. Recommendations for future work / scientific validation
 

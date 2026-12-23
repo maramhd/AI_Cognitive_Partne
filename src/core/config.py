@@ -1,17 +1,15 @@
 """Centralized configuration for the AI Cognitive Partner V2.
 
 Reads existing environment variables (from ``.env`` and the OS environment)
-without exposing secrets or changing their values. Provides typed accessors
-so configuration is consumed from a single place instead of scattered
-``os.getenv()`` calls throughout the application.
-
-All values are read-only. This module never writes to ``.env`` or modifies
-environment variables.
+without exposing secrets. Provides typed accessors so configuration is
+consumed from a single place instead of scattered ``os.getenv()`` calls.
+Application startup explicitly pins runtime caches and temporary files to the
+project directory.
 """
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from src.core.exceptions import ConfigurationError
 
@@ -55,6 +53,28 @@ def cache_dir() -> Path:
 def temp_dir() -> Path:
     """Return the temp directory path."""
     return Path(os.getenv("TEMP_DIR", str(_PROJECT_ROOT / "temp"))).resolve()
+
+
+def configure_project_runtime_paths(project_root: Optional[Path] = None) -> Dict[str, Path]:
+    """Keep application caches and downloaded model files under the project root."""
+    root = Path(project_root or _PROJECT_ROOT).resolve()
+    paths = {
+        "TEMP_DIR": root / "temp",
+        "MODELS_DIR": root / "models",
+        "CACHE_DIR": root / "cache",
+        "HF_HOME": root / "cache" / "huggingface",
+        "HF_HUB_CACHE": root / "cache" / "huggingface" / "hub",
+        "TRANSFORMERS_CACHE": root / "cache" / "huggingface" / "transformers",
+        "TORCH_HOME": root / "models" / "torch",
+        "FASTEMBED_CACHE_PATH": root / "models" / "embeddings" / "fastembed",
+        "OLLAMA_MODELS": root / "models" / "ollama",
+    }
+    for variable, path in paths.items():
+        resolved = path.resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        os.environ[variable] = str(resolved)
+        paths[variable] = resolved
+    return paths
 
 
 def logs_dir() -> Path:

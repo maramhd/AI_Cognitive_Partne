@@ -34,14 +34,16 @@ def _get_db_path() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_DB_PATH
         return str(DEMO_DB_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    from src.core.config import production_db_path
+    return production_db_path()
 
 
 def _get_faiss_path() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_FAISS_PATH
         return str(DEMO_FAISS_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "faiss_index.bin")
+    from src.core.config import production_faiss_path
+    return production_faiss_path()
 
 
 def _file_info(path_str: str) -> dict:

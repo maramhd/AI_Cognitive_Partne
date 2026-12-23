@@ -5,6 +5,7 @@ so every screen shares consistent colors, typography, spacing, and behavior.
 Business logic stays out of this module; components are pure presentation.
 """
 
+import html
 from typing import List, Optional
 from uuid import uuid4
 
@@ -110,12 +111,14 @@ def divider() -> None:
 
 def badge(text: str, variant: str = "outline") -> None:
     """Render a status/informational badge."""
-    valid = {"primary", "secondary", "attention", "critical", "outline"}
+    st.markdown(badge_markup(text, variant), unsafe_allow_html=True)
+
+
+def badge_markup(text: str, variant: str = "outline") -> str:
+    """Return escaped badge markup for table cells and other HTML renderers."""
+    valid = {"primary", "secondary", "attention", "critical", "success", "outline"}
     v = variant if variant in valid else "outline"
-    st.markdown(
-        f"<span class='acp-badge acp-badge--{v}'>{text}</span>",
-        unsafe_allow_html=True,
-    )
+    return f"<span class='acp-badge acp-badge--{v}'>{html.escape(str(text))}</span>"
 
 
 def status_pill(text: str, variant: str = "info") -> None:
@@ -547,28 +550,37 @@ def audio_recorder_component(
     Returns:
         True when a new recording is available in session state.
     """
+    import hashlib
+
     recorded = st.audio_input(
         label="Record audio note",
         key=f"acp_audio_input_{key}",
         help="Record a voice note using your microphone.",
     )
 
-    if recorded is not None:
-        # Store the recorded audio in session state for the caller to persist.
-        try:
-            content = recorded.read()
-        except Exception:
-            content = recorded.getvalue() if hasattr(recorded, "getvalue") else b""
-        st.session_state[f"acp_pending_audio_{key}"] = {
-            "name": getattr(recorded, "name", f"recording_{key}.webm"),
-            "content": content,
-            "mime_type": getattr(recorded, "type", "audio/webm"),
-            "duration_seconds": None,
-        }
-        # Clear the widget so the same recording isn't re-read on rerun.
-        st.session_state[f"acp_audio_input_{key}"] = None
-        return True
-    return False
+    if recorded is None:
+        return False
+
+    try:
+        content = recorded.read()
+    except Exception:
+        content = recorded.getvalue() if hasattr(recorded, "getvalue") else b""
+    if not content:
+        return False
+
+    digest = hashlib.sha256(content).hexdigest()
+    if st.session_state.get(f"acp_last_audio_{key}") == digest:
+        # Same bytes already handed over on a previous run; do not re-store.
+        return False
+
+    st.session_state[f"acp_pending_audio_{key}"] = {
+        "name": getattr(recorded, "name", f"recording_{key}.webm"),
+        "content": content,
+        "mime_type": getattr(recorded, "type", "audio/webm"),
+        "duration_seconds": None,
+    }
+    st.session_state[f"acp_last_audio_{key}"] = digest
+    return True
 
 
 def audio_player_component(

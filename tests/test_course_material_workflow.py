@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
+import faiss
 import numpy as np
 import pytest
 
@@ -210,7 +211,7 @@ def test_faiss_row_ids_advance_past_orphaned_vectors(tmp_path):
     orphan = np.zeros((1, 64), dtype=np.float32)
     orphan[0, 0] = 1
     store.index.add_with_ids(orphan, np.array([50], dtype=np.int64))
-    store._save_index()
+    faiss.write_index(store.index, str(store.index_path))
     store._db.close()
 
     reopened, _ = _service(tmp_path)

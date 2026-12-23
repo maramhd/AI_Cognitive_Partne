@@ -1,9 +1,13 @@
 """Course-scoped document processing, governance, and student access."""
 
 import hashlib
+import json
 import logging
+import mmap
 import os
+import shutil
 import sqlite3
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,6 +28,19 @@ from src.security.security import (
 )
 from src.vector_database.faiss_vector_db import FAISSVectorStore
 from src.courses.knowledge_version_service import record_knowledge_version
+from src.courses.processing_states import stage_label
+
+# Canonical set of file extensions accepted for course-material uploads.
+# Kept here so both the service (validation) and UI pages (display/tooltips)
+# share a single source of truth.
+_MATERIAL_UPLOAD_TYPES: frozenset[str] = frozenset(
+    {
+        ".pdf", ".txt", ".md", ".docx", ".pptx", ".xlsx", ".csv",
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff",
+    }
+    | VIDEO_EXTENSIONS
+    | AUDIO_EXTENSIONS
+)
 
 
 class CourseMaterialService:
@@ -80,8 +97,280 @@ class CourseMaterialService:
             return None
         return resolved if resolved.is_file() else None
 
+    def rename_material(
+        self, doc_id: str, course_id: str, new_filename: str
+    ) -> Dict[str, Any]:
+        """Rename the stored source and keep citations and metadata in sync."""
+        document = self._get_document(doc_id)
+        if document["course_id"] != course_id:
+            raise PermissionError("The material does not belong to this course.")
+        stored_path = self._resolve_file_path(document)
+        if not stored_path:
+            raise FileNotFoundError("The stored material file is unavailable.")
+
+        safe_name = sanitize_filename(new_filename)
+        old_name = str(document["filename"])
+        if Path(safe_name).suffix.lower() != Path(old_name).suffix.lower():
+            raise ValueError("Renaming cannot change the material file extension.")
+        if os.path.normcase(safe_name) == os.path.normcase(old_name):
+            return document
+
+        destination = (stored_path.parent / safe_name).resolve()
+        try:
+            destination.relative_to(self.data_dir)
+        except ValueError as error:
+            raise ValueError("Material storage path escaped the data directory.") from error
+        if destination.exists():
+            raise FileExistsError("A file with that name already exists.")
+
+        metadata = dict(document.get("metadata") or {})
+        metadata.update(
+            {
+                "stored_file": destination.relative_to(self.data_dir).as_posix(),
+                "original_filename": safe_name,
+            }
+        )
+        os.replace(stored_path, destination)
+        try:
+            self.vector_store.rename_document_record(doc_id, safe_name, metadata)
+        except Exception as error:
+            try:
+                os.replace(destination, stored_path)
+            except OSError as rollback_error:
+                logger.exception(
+                    "Could not roll back file rename for material %s", doc_id
+                )
+                raise RuntimeError(
+                    "The metadata update failed and the file could not be restored. "
+                    "Contact an administrator before changing this material again."
+                ) from rollback_error
+            raise RuntimeError(
+                f"Could not update material metadata; the original filename was restored: {error}"
+            ) from error
+        return self._get_document(doc_id)
+
+    def replace_material(
+        self, doc_id: str, course_id: str, filename: str, content: bytes
+    ) -> Dict[str, Any]:
+        """Process a new version before archiving the existing material."""
+        original = self._get_document(doc_id)
+        if original["course_id"] != course_id:
+            raise PermissionError("The material does not belong to this course.")
+
+        db_path = str(self.vector_store.meta_db_path)
+
+        # Keep a version trail across replacements: seed the original with a
+        # first row when it predates version recording, then append the new
+        # file to the same lineage.
+        from src.courses.material_version_service import (
+            list_material_versions,
+            record_material_version,
+            resolve_lineage_id,
+        )
+
+        lineage_id = resolve_lineage_id(db_path, doc_id)
+        try:
+            if not list_material_versions(db_path, doc_id, course_id=course_id):
+                record_material_version(
+                    db_path=db_path,
+                    doc_id=doc_id,
+                    filename=str(original.get("filename") or ""),
+                    file_hash=str(original.get("file_hash") or ""),
+                    changelog=(
+                        "Initial upload (recorded when a replacement "
+                        "was uploaded)"
+                    ),
+                    course_id=course_id,
+                    lineage_id=lineage_id,
+                )
+        except Exception as _mv_err:
+            logger.warning(
+                "Could not seed material version history for %s: %s",
+                doc_id, _mv_err,
+            )
+
+        result = self.import_document(
+            filename,
+            content,
+            course_id,
+            version_lineage_id=lineage_id,
+            version_changelog=(
+                f"Replaced {original.get('filename')} "
+                f"(previous document {doc_id})"
+            ),
+        )
+        if result["status"] != "ready":
+            raise ValueError(
+                "The replacement was not newly processed successfully. "
+                "The existing material was left unchanged."
+            )
+        replacement = result["document"]
+        if replacement["doc_id"] == doc_id:
+            raise ValueError("The replacement is identical to the existing material.")
+
+        from src.courses.course_structure_service import (
+            ensure_course_structure_tables,
+        )
+
+        ensure_course_structure_tables(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            placement = conn.execute(
+                """SELECT unit_id, lesson_id, concept_id, display_name
+                   FROM course_material_links
+                   WHERE doc_id = ? AND course_id = ?""",
+                (doc_id, course_id),
+            ).fetchone()
+            if placement:
+                conn.execute(
+                    """INSERT OR REPLACE INTO course_material_links
+                       (doc_id, course_id, unit_id, lesson_id, concept_id,
+                        display_name, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        replacement["doc_id"],
+                        course_id,
+                        placement[0],
+                        placement[1],
+                        placement[2],
+                        (
+                            replacement["filename"]
+                            if placement[3] == original["filename"]
+                            else placement[3]
+                        ),
+                        datetime.now().isoformat(timespec="seconds"),
+                    ),
+                )
+
+            old_metadata = dict(original.get("metadata") or {})
+            old_metadata["superseded_by"] = replacement["doc_id"]
+            old_metadata["superseded_at"] = datetime.now().isoformat(
+                timespec="seconds"
+            )
+            conn.execute(
+                "UPDATE documents SET metadata = ? WHERE doc_id = ?",
+                (json.dumps(old_metadata, ensure_ascii=False), doc_id),
+            )
+            conn.execute(
+                """UPDATE source_status
+                   SET enabled = 0, governance_status = 'archived', updated_at = ?
+                   WHERE doc_id = ?""",
+                (datetime.now().isoformat(timespec="seconds"), doc_id),
+            )
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            if "course_materials" in tables:
+                conn.execute(
+                    """UPDATE course_materials
+                       SET governance_status = 'archived',
+                           publication_status = 'archived'
+                       WHERE doc_id = ? AND course_id = ?""",
+                    (doc_id, course_id),
+                )
+            conn.commit()
+        except Exception as error:
+            conn.rollback()
+            raise RuntimeError(
+                "The replacement was processed, but the previous material was "
+                f"left unchanged: {error}"
+            ) from error
+        finally:
+            conn.close()
+
+        # Carry the УМК classification of the archived version onto the new
+        # file so a replacement does not silently lose its category/topic.
+        try:
+            original_metadata = dict(original.get("metadata") or {})
+            carried = {
+                key: original_metadata[key]
+                for key in (
+                    "material_category",
+                    "material_session_type",
+                    "topic",
+                    "description",
+                )
+                if key in original_metadata
+            }
+            if carried:
+                self.vector_store.update_document_metadata(
+                    replacement["doc_id"], carried
+                )
+                fresh = self._get_document(replacement["doc_id"])
+                self._upsert_course_material_row(
+                    doc_id=fresh["doc_id"],
+                    course_id=fresh["course_id"],
+                    filename=fresh["filename"],
+                    file_hash=fresh["file_hash"],
+                    file_size=fresh.get("file_size", 0),
+                    source_type=fresh.get("source_type", "document"),
+                    total_pages=fresh.get("total_pages", 0),
+                    status=fresh.get("status", "ready"),
+                    governance_status=fresh.get(
+                        "governance_status", "pending_review"
+                    ),
+                    publication_status=fresh.get("metadata", {}).get(
+                        "publication_status", "draft"
+                    ),
+                    chunk_count=fresh.get("chunk_count", 0),
+                    metadata=fresh.get("metadata", {}),
+                )
+        except Exception as _carry_err:
+            logger.warning(
+                "Could not carry the material classification to %s: %s",
+                replacement["doc_id"], _carry_err,
+            )
+
+        return {
+            "status": "replaced",
+            "document": self._get_document(replacement["doc_id"]),
+            "archived_document": self._get_document(doc_id),
+        }
+
+    def _record_processing_stage(
+        self, doc_id: str, stage: str, detail: Optional[str] = None
+    ) -> None:
+        """Append a timestamped processing stage to document metadata.
+
+        Additive, best-effort metadata used by the teacher UI to show upload
+        progress and to pinpoint failures. It never changes document status,
+        approval, or publication state, and never raises.
+        """
+        try:
+            now = datetime.now().isoformat(timespec="seconds")
+            document = self._get_document(doc_id)
+            metadata = dict(document.get("metadata") or {})
+            history = list(metadata.get("processing_stages") or [])
+            entry: Dict[str, Any] = {"stage": stage, "label": stage_label(stage), "at": now}
+            if detail:
+                entry["detail"] = str(detail)
+            history.append(entry)
+            self.vector_store.update_document_metadata(
+                doc_id,
+                {
+                    "processing_stage": stage,
+                    "processing_stage_label": stage_label(stage),
+                    "processing_stages": history,
+                },
+            )
+        except Exception as stage_error:
+            logger.debug(
+                "Could not record processing stage %s for %s: %s",
+                stage, doc_id, stage_error,
+            )
+
     def import_document(
-        self, filename: str, content: bytes, course_id: str
+        self,
+        filename: str,
+        content: bytes,
+        course_id: str,
+        *,
+        version_lineage_id: Optional[str] = None,
+        version_changelog: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Import a course material of any supported format.
 
@@ -103,11 +392,7 @@ class CourseMaterialService:
             raise ValueError(message)
 
         ext = Path(filename).suffix.lower()
-        supported_exts = {
-            ".pdf", ".txt", ".md", ".docx", ".pptx", ".xlsx", ".csv",
-            ".png", ".jpg", ".jpeg", ".webp",
-        } | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
-        if ext not in supported_exts:
+        if ext not in _MATERIAL_UPLOAD_TYPES:
             raise ValueError(f"Unsupported file format: {ext}")
 
         if b"%PDF-" in content[:1024] and ext != ".pdf":
@@ -204,12 +489,27 @@ class CourseMaterialService:
                 governance_status="pending_review",
                 publication_status="draft",
                 chunk_count=0,
+                metadata=document_metadata,
             )
         except Exception as _cm_err:
             logger.warning(
                 "Could not insert course_materials row for %s: %s",
                 filename, _cm_err,
             )
+
+        is_media = ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS
+        self._record_processing_stage(
+            doc_id, "uploaded", detail=f"{filename} received ({len(content)} bytes)"
+        )
+        self._record_processing_stage(
+            doc_id,
+            "extracting_audio" if is_media else "processing",
+            detail=(
+                "Audio extraction and transcription run in this step."
+                if is_media
+                else "Text extraction and chunking."
+            ),
+        )
 
         try:
             # Extract + chunk through the unified multi-format processor.
@@ -286,6 +586,32 @@ class CourseMaterialService:
 
             # Index image OCR chunks together with text chunks.
             all_chunks = list(chunks) + image_chunks
+
+            if is_media:
+                transcribed = sum(
+                    1
+                    for c in all_chunks
+                    if (c.metadata or {}).get("transcription_available")
+                    or bool((c.content or "").strip())
+                    and (c.metadata or {}).get("evidence_origin")
+                    not in {"duration_unavailable", "no_speech_detected", "metadata_only"}
+                )
+                self._record_processing_stage(
+                    doc_id,
+                    "transcribing",
+                    detail=(
+                        f"{transcribed} timestamped transcript segment(s) indexed."
+                        if transcribed
+                        else "No transcript extracted (FFmpeg/faster-whisper unavailable "
+                        "or no speech detected); metadata-only chunks stored."
+                    ),
+                )
+
+            self._record_processing_stage(
+                doc_id,
+                "indexing",
+                detail=f"Embedding and indexing {len(all_chunks)} chunk(s).",
+            )
 
             existing_models = set(self.vector_store.get_embedding_models(course_id))
             active_model = self.embedding_generator.get_model_name()
@@ -364,6 +690,7 @@ class CourseMaterialService:
                         timestamp_location=timestamp_location,
                         embedding_model=active_model,
                         embedding_dimension=embedding_dim,
+                        metadata=json.dumps(chunk.metadata) if hasattr(chunk, "metadata") and isinstance(chunk.metadata, dict) else None,
                     )
             except Exception as _ki_err:
                 # Never block material import due to knowledge-item logging.
@@ -394,6 +721,11 @@ class CourseMaterialService:
                 },
             )
             self.vector_store.update_document_status(doc_id, "ready")
+            self._record_processing_stage(
+                doc_id,
+                "completed",
+                detail=f"{len(all_chunks)} chunk(s) ready for retrieval.",
+            )
             # Sync course_materials table with final processing state.
             try:
                 document = self._get_document(doc_id)
@@ -411,6 +743,7 @@ class CourseMaterialService:
                         "publication_status", "draft"
                     ),
                     chunk_count=len(all_chunks),
+                    metadata=document.get("metadata", {}),
                 )
             except Exception as _cm_err:
                 logger.warning(
@@ -434,6 +767,26 @@ class CourseMaterialService:
                     "Could not record knowledge version for %s: %s",
                     filename, _kv_err,
                 )
+            # Per-material file version (additive audit trail; never blocking).
+            try:
+                from src.courses.material_version_service import (
+                    record_material_version,
+                )
+
+                record_material_version(
+                    db_path=str(self.vector_store.meta_db_path),
+                    doc_id=doc_id,
+                    filename=filename,
+                    file_hash=file_hash,
+                    changelog=version_changelog or "Initial upload",
+                    course_id=course_id,
+                    lineage_id=version_lineage_id,
+                )
+            except Exception as _mv_err:
+                logger.warning(
+                    "Could not record material version for %s: %s",
+                    filename, _mv_err,
+                )
             return {
                 "status": "ready",
                 "document": next(
@@ -447,6 +800,9 @@ class CourseMaterialService:
                 ),
             }
         except Exception as error:
+            self._record_processing_stage(
+                doc_id, "failed", detail=str(error)
+            )
             self.vector_store.update_document_metadata(
                 doc_id,
                 {
@@ -474,6 +830,7 @@ class CourseMaterialService:
                         "publication_status", "draft"
                     ),
                     chunk_count=document.get("chunk_count", 0),
+                    metadata=document.get("metadata", {}),
                 )
             except Exception as _cm_err:
                 logger.warning(
@@ -536,6 +893,113 @@ class CourseMaterialService:
         )
         return document
 
+    def move_material(
+        self, doc_id: str, source_course_id: str, target_course_id: str
+    ) -> Dict[str, Any]:
+        """Move an already-ingested material to another course.
+
+        Extraction results are preserved: FAISS vectors, chunk rows, metadata,
+        chunks, approval state and stored file are untouched. Only the course
+        ownership columns are updated, so the material keeps its chunks and
+        appears in the target course exactly as it was reviewed.
+        """
+        document = self._get_document(doc_id)
+        if document["course_id"] != source_course_id:
+            raise PermissionError("The material does not belong to the source course.")
+        if source_course_id == target_course_id:
+            raise ValueError("The material is already in this course.")
+        if not self.vector_store.get_course(target_course_id):
+            raise ValueError(f"Unknown target course: {target_course_id}")
+
+        metadata = dict(document.get("metadata") or {})
+        doc_models = {
+            metadata.get("embedding_model"),
+            *(chunk.get("embedding_model")
+              for chunk in self.vector_store.get_chunks_for_document(doc_id)),
+        }
+        doc_models.discard(None)
+        target_models = {
+            model for model in self.vector_store.get_embedding_models(target_course_id)
+            if model
+        }
+        if target_models and any(model not in target_models for model in doc_models):
+            raise RuntimeError(
+                "This material uses an embedding model incompatible with the "
+                "target course. Reprocess it before moving."
+            )
+
+        now = datetime.now().isoformat(timespec="seconds")
+        db_path = str(self.vector_store.meta_db_path)
+        from src.courses.course_structure_service import ensure_course_structure_tables
+        ensure_course_structure_tables(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE documents SET course_id = ? WHERE doc_id = ?",
+                (target_course_id, doc_id),
+            )
+            conn.execute(
+                "UPDATE chunks SET course_id = ? WHERE doc_id = ?",
+                (target_course_id, doc_id),
+            )
+            conn.execute(
+                "UPDATE images SET course_id = ? WHERE doc_id = ?",
+                (target_course_id, doc_id),
+            )
+            conn.execute(
+                "UPDATE source_status SET course_id = ?, updated_at = ? WHERE doc_id = ?",
+                (target_course_id, now, doc_id),
+            )
+            conn.execute(
+                """UPDATE knowledge_items SET course_id = ?
+                   WHERE source_id = ? OR original_file_id = ?""",
+                (target_course_id, doc_id, doc_id),
+            )
+            conn.execute(
+                "DELETE FROM course_material_links WHERE doc_id = ? AND course_id = ?",
+                (doc_id, source_course_id),
+            )
+            conn.execute(
+                """UPDATE course_materials SET course_id = ?,
+                       governance_status = 'pending_review',
+                       publication_status = 'draft'
+                   WHERE doc_id = ?""",
+                (target_course_id, doc_id),
+            )
+            conn.commit()
+        except Exception as error:
+            conn.rollback()
+            raise RuntimeError(f"Could not move the material: {error}") from error
+        finally:
+            conn.close()
+
+        # Chunk metadata carries the course id for retrieval filters.
+        for chunk in self.vector_store.get_chunks_for_document(doc_id):
+            chunk_meta = dict(chunk.get("metadata") or {})
+            chunk_meta["course_id"] = target_course_id
+            conn = sqlite3.connect(db_path, timeout=30)
+            try:
+                conn.execute(
+                    "UPDATE chunks SET metadata = ? WHERE chunk_id = ?",
+                    (json.dumps(chunk_meta, ensure_ascii=False), chunk["id"]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        # A moved source must be reviewed again before students can see it.
+        self.vector_store.set_governance_status(doc_id, "pending_review")
+        self.vector_store.set_source_enabled(doc_id, False)
+        metadata["publication_status"] = "draft"
+        metadata["moved_from_course"] = source_course_id
+        metadata["moved_at"] = now
+        self.vector_store.update_document_metadata(doc_id, metadata)
+        logger.info(
+            "Moved material %s from %s to %s", doc_id, source_course_id, target_course_id
+        )
+        return self._get_document(doc_id)
+
     def _upsert_course_material_row(
         self,
         doc_id: str,
@@ -549,35 +1013,84 @@ class CourseMaterialService:
         governance_status: str = "pending_review",
         publication_status: str = "draft",
         chunk_count: int = 0,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Insert or update a row in the course_materials table.
 
         Keeps the dashboard-facing course_materials table in sync with the
-        FAISS document registry. Safe: INSERT OR REPLACE, no data loss.
+        FAISS document registry. Safe: no data loss — the УМК classification
+        (``topic``/``description``) and the stored metadata are preserved
+        when the caller does not supply them, so approving or publishing a
+        classified material never wipes its classification.
         """
         conn = sqlite3.connect(str(self.vector_store.meta_db_path), timeout=30)
         try:
+            # Column sets differ between schema creation paths (app.py and
+            # demo_db_manager add topic/description; faiss_vector_db does
+            # not), so only write the columns that actually exist.
+            available = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(course_materials)"
+                ).fetchall()
+            }
+            if metadata is None:
+                existing = None
+                if {"topic", "description", "metadata"} <= available:
+                    existing = conn.execute(
+                        "SELECT topic, description, metadata "
+                        "FROM course_materials WHERE doc_id = ?",
+                        (doc_id,),
+                    ).fetchone()
+                topic = existing[0] if existing else None
+                description = existing[1] if existing else None
+                stored_metadata = existing[2] if existing else "{}"
+            else:
+                topic = str(metadata.get("topic") or "") or None
+                description = str(metadata.get("description") or "") or None
+                stored_metadata = json.dumps(metadata, ensure_ascii=False)
+
+            columns = [
+                "doc_id",
+                "course_id",
+                "filename",
+                "file_hash",
+                "file_size",
+                "source_type",
+                "total_pages",
+                "uploaded_at",
+                "status",
+                "governance_status",
+                "publication_status",
+                "chunk_count",
+            ]
+            values: List[Any] = [
+                doc_id,
+                course_id,
+                filename,
+                file_hash,
+                file_size,
+                source_type,
+                total_pages,
+                datetime.now().isoformat(),
+                status,
+                governance_status,
+                publication_status,
+                chunk_count,
+            ]
+            for column, value in (
+                ("topic", topic),
+                ("description", description),
+                ("metadata", stored_metadata or "{}"),
+            ):
+                if column in available:
+                    columns.append(column)
+                    values.append(value)
+            placeholders = ", ".join("?" for _ in columns)
             conn.execute(
-                """INSERT OR REPLACE INTO course_materials
-                   (doc_id, course_id, filename, file_hash, file_size,
-                    source_type, total_pages, uploaded_at, status,
-                    governance_status, publication_status, chunk_count, metadata)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    doc_id,
-                    course_id,
-                    filename,
-                    file_hash,
-                    file_size,
-                    source_type,
-                    total_pages,
-                    datetime.now().isoformat(),
-                    status,
-                    governance_status,
-                    publication_status,
-                    chunk_count,
-                    "{}",
-                ),
+                f"INSERT OR REPLACE INTO course_materials "
+                f"({', '.join(columns)}) VALUES ({placeholders})",
+                values,
             )
             conn.commit()
         finally:
@@ -615,6 +1128,7 @@ class CourseMaterialService:
                     "publication_status", "draft"
                 ),
                 chunk_count=document.get("chunk_count", 0),
+                metadata=document.get("metadata", {}),
             )
         except Exception as _cm_err:
             logger.warning(
@@ -652,6 +1166,7 @@ class CourseMaterialService:
                     "publication_status", "draft"
                 ),
                 chunk_count=document.get("chunk_count", 0),
+                metadata=document.get("metadata", {}),
             )
         except Exception as _cm_err:
             logger.warning(
@@ -669,6 +1184,8 @@ class CourseMaterialService:
         self.vector_store.update_document_metadata(
             doc_id, {"publication_status": "published"}
         )
+        # Re-read so the mirrored metadata carries the new publication state.
+        document = self._get_document(doc_id)
         # Sync course_materials table.
         try:
             self._upsert_course_material_row(
@@ -683,6 +1200,7 @@ class CourseMaterialService:
                 governance_status="approved",
                 publication_status="published",
                 chunk_count=document.get("chunk_count", 0),
+                metadata=document.get("metadata", {}),
             )
         except Exception as _cm_err:
             logger.warning(
@@ -706,6 +1224,8 @@ class CourseMaterialService:
                 "Could not invalidate knowledge items for %s: %s",
                 doc_id, _ki_err,
             )
+        # Re-read so the mirrored metadata carries the new publication state.
+        document = self._get_document(doc_id)
         # Sync course_materials table.
         try:
             self._upsert_course_material_row(
@@ -720,6 +1240,7 @@ class CourseMaterialService:
                 governance_status=document.get("governance_status", "approved"),
                 publication_status="unpublished",
                 chunk_count=document.get("chunk_count", 0),
+                metadata=document.get("metadata", {}),
             )
         except Exception as _cm_err:
             logger.warning(
@@ -737,6 +1258,12 @@ class CourseMaterialService:
         if document["course_id"] != course_id:
             raise PermissionError("The material does not belong to this course.")
         stored_path = self._resolve_file_path(document)
+        image_records = [
+            image for image in self.vector_store.list_images(course_id)
+            if image.get("doc_id") == doc_id
+        ]
+        for image in image_records:
+            self.vector_store.delete_image(image["image_id"])
         deleted_chunks = self.vector_store.delete_document(doc_id)
         # Delete from course_materials table.
         try:
@@ -761,6 +1288,27 @@ class CourseMaterialService:
                 "Could not delete knowledge items for %s: %s",
                 doc_id, _ki_err,
             )
+        try:
+            from src.courses.course_structure_service import (
+                ensure_course_structure_tables,
+            )
+
+            db_path = str(self.vector_store.meta_db_path)
+            ensure_course_structure_tables(db_path)
+            conn = sqlite3.connect(db_path, timeout=30)
+            try:
+                conn.execute(
+                    "DELETE FROM course_material_links WHERE doc_id = ? AND course_id = ?",
+                    (doc_id, course_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as link_error:
+            raise RuntimeError(
+                "The material was removed, but its course placement could not "
+                f"be deleted: {link_error}"
+            ) from link_error
         if stored_path:
             try:
                 stored_path.unlink()
@@ -772,34 +1320,50 @@ class CourseMaterialService:
         return deleted_chunks
 
     def reprocess_video(self, doc_id: str, course_id: str) -> Dict[str, Any]:
-        """Re-run video transcription and indexing for an existing course video.
+        """Re-run media transcription and indexing for an existing course media file.
 
-        The existing document is replaced through the regular ingestion
-        workflow, which resets approval and publication so the teacher can
-        review the newly extracted transcript before students access it.
+        Supports video and audio materials. The existing document is replaced
+        through the regular ingestion workflow, which resets approval and
+        publication so the teacher can review the newly extracted transcript
+        before students access it.
         """
         document = self._get_document(doc_id)
         if document["course_id"] != course_id:
             raise PermissionError("The material does not belong to this course.")
         extension = Path(document["filename"]).suffix.lower()
-        if extension not in VIDEO_EXTENSIONS:
-            raise ValueError("Only video materials can be reprocessed.")
+        if extension not in (VIDEO_EXTENSIONS | AUDIO_EXTENSIONS):
+            raise ValueError("Only audio and video materials can be reprocessed.")
         stored_path = self._resolve_file_path(document)
         if stored_path is None:
-            raise FileNotFoundError("The stored video file is unavailable.")
+            raise FileNotFoundError("The stored media file is unavailable.")
 
         index_health = self.vector_store.consistency_check()
         if not index_health["consistent"]:
             raise RuntimeError(
-                "Video transcription cannot be retried while the FAISS index and "
+                "Media transcription cannot be retried while the FAISS index and "
                 "SQLite metadata are inconsistent. Run the controlled index "
                 "recovery workflow first."
             )
 
-        content = stored_path.read_bytes()
         filename = document["filename"]
-        self.delete_material(doc_id, course_id)
-        return self.import_document(filename, content, course_id)
+        # Large videos (~100 MB) must not be read fully into RAM: the app also
+        # holds the E5 model, FAISS index and Whisper in memory. Work from a
+        # temporary copy and a read-only memory map, which keeps the original
+        # file deletable on Windows while avoiding a second full-size buffer.
+        if stored_path.stat().st_size <= 32 * 1024 * 1024:
+            content = stored_path.read_bytes()
+            self.delete_material(doc_id, course_id)
+            return self.import_document(filename, content, course_id)
+        with tempfile.TemporaryDirectory(prefix="acp_reprocess_") as temp_dir:
+            copy_path = Path(temp_dir) / filename
+            shutil.copyfile(stored_path, copy_path)
+            self.delete_material(doc_id, course_id)
+            with copy_path.open("rb") as handle:
+                content = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    return self.import_document(filename, content, course_id)
+                finally:
+                    content.close()
 
     def list_course_materials(self, course_id: str) -> List[Dict[str, Any]]:
         return [
@@ -807,6 +1371,35 @@ class CourseMaterialService:
             for document in self.vector_store.list_documents()
             if document["course_id"] == course_id
         ]
+
+    def course_material_inventory(
+        self, course_id: str, course_title: str = ""
+    ) -> Dict[str, Any]:
+        """Build the УМК package inventory for a single course.
+
+        Counts only materials that belong to ``course_id`` and reports every
+        required content category that has no material as *missing*. Nothing
+        is created or inferred here.
+        """
+        from src.courses.material_catalog import load_course_inventory
+
+        documents = self.list_course_materials(course_id)
+        published = {
+            document["doc_id"]
+            for document in documents
+            if document["status"] == "ready"
+            and document["governance_status"] == "approved"
+            and document["enabled"]
+            and self._is_published(document)
+            and self._resolve_file_path(document) is not None
+        }
+        return load_course_inventory(
+            str(self.vector_store.meta_db_path),
+            course_id,
+            documents,
+            course_title=course_title,
+            published_doc_ids=published,
+        )
 
     def list_student_courses(self, student_id: str) -> List[Dict[str, Any]]:
         return self.vector_store.list_courses_for_student(student_id)

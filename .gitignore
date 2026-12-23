@@ -23,6 +23,8 @@ backups/
 qa/_runtime/
 sourses/
 src/data/
+.test-runtime/
+unused-test-db
 
 # Generated database / vector artifacts
 *.db

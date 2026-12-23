@@ -25,6 +25,8 @@ Args:
 """
 
 import logging
+import uuid
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from src.core.database import connect
@@ -68,12 +70,11 @@ class CourseService:
     ) -> str:
         """Create a new course.
 
-        Only administrators can create courses. The actor must be an
-        active administrator. If owner_user_id is provided, it must
-        reference an active teacher account.
+        Administrators can create courses and assign an active teacher as
+        owner. Active teachers can create courses that they own.
 
         Args:
-            actor_user_id: ID of the user creating the course (must be admin).
+            actor_user_id: ID of the user creating the course.
             title: Course title.
             description: Optional course description.
             owner_user_id: Optional ID of the teacher who owns the course.
@@ -82,10 +83,28 @@ class CourseService:
             The new course ID.
 
         Raises:
-            AuthorizationError: If the actor is not an active administrator.
+            AuthorizationError: If the actor is not authorized to create a course.
             ValidationError: If the title is empty or owner is invalid.
             DatabaseError: If the database operation fails.
         """
+        title = (title or "").strip()
+        if not title:
+            raise ValidationError("Course title is required.", code="validation_failed")
+
+        actor = self._auth_service.get_user_by_id(actor_user_id)
+        if actor and actor.get("role") == "teacher":
+            if actor.get("status") != "active":
+                raise AuthorizationError(
+                    "An active teacher account is required.",
+                    code="inactive_teacher",
+                )
+            if owner_user_id and owner_user_id != actor_user_id:
+                raise AuthorizationError(
+                    "Teachers can only create courses they own.",
+                    code="teacher_owner_mismatch",
+                )
+            return self._create_teacher_course(actor_user_id, title, description)
+
         try:
             return self._admin_service.create_course(
                 actor_user_id=actor_user_id,
@@ -104,6 +123,52 @@ class CourseService:
                 code="course_create_failed",
             ) from exc
 
+    def _create_teacher_course(
+        self,
+        teacher_id: str,
+        title: str,
+        description: str,
+    ) -> str:
+        """Create an owned course that starts as a draft for an active teacher.
+
+        Mirrors AdminService.create_course: new courses begin as ``draft`` and
+        become visible to students only once the teacher publishes them.
+        """
+        course_id = f"course-{uuid.uuid4().hex[:12]}"
+        values = {
+            "course_id": course_id,
+            "title": title,
+            "description": (description or "").strip(),
+            "owner_user_id": teacher_id,
+            "institution_id": None,
+            "metadata": "{}",
+            "created_at": datetime.now().isoformat(),
+            "status": "draft",
+        }
+        conn = connect(self.db_path)
+        try:
+            available = {
+                row["name"] for row in conn.execute("PRAGMA table_info(courses)")
+            }
+            if "owner_user_id" not in available:
+                raise DatabaseError(
+                    "Course ownership is not available in the database schema.",
+                    code="course_schema_incomplete",
+                )
+            columns = [name for name in values if name in available]
+            conn.execute(
+                f"INSERT INTO courses ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                [values[name] for name in columns],
+            )
+            conn.commit()
+            return course_id
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def update_course(
         self,
         actor_user_id: str,
@@ -115,11 +180,11 @@ class CourseService:
     ) -> None:
         """Update an existing course.
 
-        Only administrators can update courses. Validates that the course
-        exists and that the owner (if provided) is an active teacher.
+        Administrators can update any course. Teachers can update only
+        courses they own and cannot transfer ownership.
 
         Args:
-            actor_user_id: ID of the user updating the course (must be admin).
+            actor_user_id: ID of the user updating the course.
             course_id: ID of the course to update.
             title: New course title.
             description: New course description.
@@ -127,7 +192,7 @@ class CourseService:
             status: New course status (draft, published, active, archived).
 
         Raises:
-            AuthorizationError: If the actor is not an active administrator.
+            AuthorizationError: If the actor is not authorized to update the course.
             NotFoundError: If the course does not exist.
             ValidationError: If the status is invalid or fields are missing.
             DatabaseError: If the database operation fails.
@@ -141,9 +206,53 @@ class CourseService:
                 code="invalid_status",
             )
 
-        # Verify course exists before delegating
-        if not self.get_course(course_id):
+        course = self.get_course(course_id)
+        if not course:
             raise NotFoundError(f"Unknown course: {course_id}", code="course_not_found")
+
+        actor = self._auth_service.get_user_by_id(actor_user_id)
+        if actor and actor.get("role") == "teacher":
+            if actor.get("status") != "active":
+                raise AuthorizationError(
+                    "An active teacher account is required.",
+                    code="inactive_teacher",
+                )
+            if course.get("owner_user_id") != actor_user_id:
+                raise AuthorizationError(
+                    "Teachers can only update courses they own.",
+                    code="teacher_not_owner",
+                )
+            if owner_user_id not in (None, actor_user_id):
+                raise AuthorizationError(
+                    "Teachers cannot transfer course ownership.",
+                    code="teacher_owner_mismatch",
+                )
+            conn = connect(self.db_path)
+            try:
+                cursor = conn.execute(
+                    """UPDATE courses
+                       SET title = ?, description = ?, status = ?
+                       WHERE course_id = ? AND owner_user_id = ?""",
+                    (
+                        title,
+                        (description or "").strip(),
+                        status,
+                        course_id,
+                        actor_user_id,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise NotFoundError(
+                        f"Unknown course: {course_id}",
+                        code="course_not_found",
+                    )
+                conn.commit()
+                return
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
         try:
             self._admin_service.update_course(
@@ -206,28 +315,170 @@ class CourseService:
         actor_user_id: str,
         course_id: str,
     ) -> None:
-        """Deactivate (archive) a course. Administrator only."""
+        """Archive a course for its owner or an administrator."""
+        course = self.get_course(course_id)
+        if not course:
+            raise NotFoundError(f"Unknown course: {course_id}", code="course_not_found")
         self.update_course(
             actor_user_id=actor_user_id,
             course_id=course_id,
-            title=self.get_course(course_id)["title"],
-            description=self.get_course(course_id).get("description") or "",
-            owner_user_id=self.get_course(course_id).get("owner_user_id"),
+            title=course["title"],
+            description=course.get("description") or "",
+            owner_user_id=course.get("owner_user_id"),
             status="archived",
         )
+
+    def delete_course(
+        self,
+        actor_user_id: str,
+        course_id: str,
+    ) -> None:
+        """Permanently delete an archived course with no student evidence.
+
+        This is intentionally stricter than archive: submissions, grades,
+        conversations, diagnostic reports, and course materials block deletion.
+        The operation never falls back to deactivating or deleting production
+        data automatically.
+        """
+        course = self.get_course(course_id)
+        if not course:
+            raise NotFoundError(f"Unknown course: {course_id}", code="course_not_found")
+        if course.get("status") != "archived":
+            raise ValidationError(
+                "Archive the course before permanent deletion.",
+                code="course_delete_requires_archive",
+            )
+
+        actor = self._auth_service.get_user_by_id(actor_user_id)
+        if not actor:
+            raise AuthorizationError("Actor user not found.", code="actor_not_found")
+        if actor["role"] == "teacher":
+            if course.get("owner_user_id") != actor_user_id:
+                raise AuthorizationError(
+                    "Teachers can only delete courses they own.",
+                    code="teacher_not_owner",
+                )
+        elif actor["role"] != "administrator":
+            raise AuthorizationError(
+                "Only administrators and teachers can delete courses.",
+                code="unauthorized_role",
+            )
+
+        conn = connect(self.db_path)
+        try:
+            tables = {
+                row["name"]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            blocking_tables = [
+                ("student_submissions", "student submissions"),
+                ("instructor_final_grades", "final grades"),
+                ("student_diagnostic_reports", "diagnostic reports"),
+                ("student_concept_reviews", "concept review decisions"),
+                ("conversations", "student conversations"),
+                ("course_materials", "course materials"),
+            ]
+            for table_name, label in blocking_tables:
+                if table_name not in tables:
+                    continue
+                if table_name == "instructor_final_grades":
+                    count = conn.execute(
+                        """SELECT COUNT(*) FROM instructor_final_grades g
+                           JOIN student_submissions s
+                             ON s.submission_id = g.submission_id
+                           JOIN assignments a
+                             ON a.assignment_id = s.assignment_id
+                           WHERE a.course_id = ?""",
+                        (course_id,),
+                    ).fetchone()[0]
+                elif table_name == "student_submissions":
+                    count = conn.execute(
+                        """SELECT COUNT(*) FROM student_submissions s
+                           JOIN assignments a
+                             ON a.assignment_id = s.assignment_id
+                           WHERE a.course_id = ?""",
+                        (course_id,),
+                    ).fetchone()[0]
+                elif table_name == "conversations":
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM conversations WHERE course_id = ?",
+                        (course_id,),
+                    ).fetchone()[0]
+                elif table_name == "student_diagnostic_reports":
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM student_diagnostic_reports WHERE course_id = ?",
+                        (course_id,),
+                    ).fetchone()[0]
+                elif table_name == "student_concept_reviews":
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM student_concept_reviews WHERE course_id = ?",
+                        (course_id,),
+                    ).fetchone()[0]
+                else:
+                    count = conn.execute(
+                        "SELECT COUNT(*) FROM course_materials WHERE course_id = ?",
+                        (course_id,),
+                    ).fetchone()[0]
+                if count:
+                    raise ValidationError(
+                        f"Cannot delete the course because it contains {label}. "
+                        "Keep it archived or remove those records first.",
+                        code="course_delete_blocked",
+                    )
+
+            conn.execute("BEGIN IMMEDIATE")
+            for table_name, column in (
+                ("course_ai_prompts", "course_id"),
+                ("course_units", "course_id"),
+                ("course_lessons", "course_id"),
+                ("course_material_links", "course_id"),
+                ("course_concepts", "course_id"),
+                ("course_concept_criteria", "course_id"),
+                ("course_enrollments", "course_id"),
+                ("assignments", "course_id"),
+            ):
+                if table_name in tables:
+                    if table_name == "course_concept_criteria":
+                        conn.execute(
+                            "DELETE FROM course_concept_criteria "
+                            "WHERE course_id = ?",
+                            (course_id,),
+                        )
+                    else:
+                        conn.execute(
+                            f"DELETE FROM {table_name} WHERE {column} = ?",
+                            (course_id,),
+                        )
+            cursor = conn.execute(
+                "DELETE FROM courses WHERE course_id = ?",
+                (course_id,),
+            )
+            if cursor.rowcount != 1:
+                raise NotFoundError("Unknown course.", code="course_not_found")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def reactivate_course(
         self,
         actor_user_id: str,
         course_id: str,
     ) -> None:
-        """Reactivate a course. Administrator only."""
+        """Reactivate an archived course for its owner or an administrator."""
+        course = self.get_course(course_id)
+        if not course:
+            raise NotFoundError(f"Unknown course: {course_id}", code="course_not_found")
         self.update_course(
             actor_user_id=actor_user_id,
             course_id=course_id,
-            title=self.get_course(course_id)["title"],
-            description=self.get_course(course_id).get("description") or "",
-            owner_user_id=self.get_course(course_id).get("owner_user_id"),
+            title=course["title"],
+            description=course.get("description") or "",
+            owner_user_id=course.get("owner_user_id"),
             status="active",
         )
 
@@ -271,38 +522,34 @@ class CourseService:
                 code="actor_not_found",
             )
         if actor["role"] == "administrator":
-            pass  # admins can enroll in any course
+            try:
+                return self._admin_service.enroll_student(
+                    actor_user_id=actor_user_id,
+                    student_id=student_id,
+                    course_id=course_id,
+                )
+            except PermissionError as exc:
+                raise AuthorizationError(str(exc), code="admin_required") from exc
+            except ValueError as exc:
+                raise ValidationError(str(exc), code="validation_failed") from exc
+            except Exception as exc:
+                logger.error(
+                    "Error enrolling student %s in course %s: %s",
+                    student_id, course_id, exc,
+                )
+                raise DatabaseError("Enrollment failed.", code="enrollment_failed") from exc
         elif actor["role"] == "teacher":
             if not self.teacher_owns_course(actor_user_id, course_id):
                 raise AuthorizationError(
                     "Teachers can only enroll students in courses they own.",
                     code="teacher_not_owner",
                 )
+            return self._auth_service.enroll_student_in_course(student_id, course_id)
         else:
             raise AuthorizationError(
                 "Only administrators and teachers can enroll students.",
                 code="unauthorized_role",
             )
-
-        try:
-            return self._admin_service.enroll_student(
-                actor_user_id=actor_user_id,
-                student_id=student_id,
-                course_id=course_id,
-            )
-        except PermissionError as exc:
-            raise AuthorizationError(str(exc), code="admin_required") from exc
-        except ValueError as exc:
-            raise ValidationError(str(exc), code="validation_failed") from exc
-        except Exception as exc:
-            logger.error(
-                "Error enrolling student %s in course %s: %s",
-                student_id, course_id, exc,
-            )
-            raise DatabaseError(
-                "Enrollment failed.",
-                code="enrollment_failed",
-            ) from exc
 
     def remove_student(
         self,
@@ -335,36 +582,34 @@ class CourseService:
                 code="actor_not_found",
             )
         if actor["role"] == "administrator":
-            pass
+            try:
+                return self._admin_service.remove_student(
+                    actor_user_id=actor_user_id,
+                    student_id=student_id,
+                    course_id=course_id,
+                )
+            except PermissionError as exc:
+                raise AuthorizationError(str(exc), code="admin_required") from exc
+            except Exception as exc:
+                logger.error(
+                    "Error removing student %s from course %s: %s",
+                    student_id, course_id, exc,
+                )
+                raise DatabaseError(
+                    "Could not remove enrollment.", code="unenrollment_failed"
+                ) from exc
         elif actor["role"] == "teacher":
             if not self.teacher_owns_course(actor_user_id, course_id):
                 raise AuthorizationError(
                     "Teachers can only remove students from courses they own.",
                     code="teacher_not_owner",
                 )
+            return self._auth_service.remove_student_from_course(student_id, course_id)
         else:
             raise AuthorizationError(
                 "Only administrators and teachers can remove students.",
                 code="unauthorized_role",
             )
-
-        try:
-            return self._admin_service.remove_student(
-                actor_user_id=actor_user_id,
-                student_id=student_id,
-                course_id=course_id,
-            )
-        except PermissionError as exc:
-            raise AuthorizationError(str(exc), code="admin_required") from exc
-        except Exception as exc:
-            logger.error(
-                "Error removing student %s from course %s: %s",
-                student_id, course_id, exc,
-            )
-            raise DatabaseError(
-                "Could not remove enrollment.",
-                code="unenrollment_failed",
-            ) from exc
 
     # ------------------------------------------------------------------
     # Access checks

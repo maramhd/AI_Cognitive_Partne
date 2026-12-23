@@ -35,7 +35,8 @@ def _get_db_path() -> str:
         from demo_db_manager import DEMO_DB_PATH
         return str(DEMO_DB_PATH)
     from pathlib import Path
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    from src.core.config import production_db_path
+    return production_db_path()
 
 
 def _count_users(db_path: str) -> int:

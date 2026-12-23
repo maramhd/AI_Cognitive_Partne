@@ -23,6 +23,7 @@ from src.assessment.concept_map_service import (
     set_concept,
 )
 from src.assessment.evidence_collector import collect_student_evidence
+from src.assignments.assignment_service import ensure_assignment_concept_tables
 from src.assessment.diagnostic_service import (
     DiagnosticService,
     STATUSES,
@@ -209,6 +210,29 @@ def _add_graded(db_path, student_id, assignment_id, title, score, feedback, ts):
     )
     conn.commit()
     conn.close()
+    # Test assignments must state the intended concept explicitly, just as the
+    # teacher UI does; title keyword overlap is not an evidence link.
+    title_to_concept = {
+        "Business Model Canvas Assignment": "Business Model",
+        "Customer Segmentation Analysis": "Customer Segmentation",
+        "Financial Planning Practical Task": "Financial Planning",
+        "Business Model Draft": "Business Model",
+        "Market Validation Report": "Customer Segmentation",
+        "Business Model Repeated Errors": "Business Model",
+        "Customer Segmentation Task": "Customer Segmentation",
+    }
+    concept_name = title_to_concept.get(title)
+    if concept_name:
+        concept_id = next(
+            concept["concept_id"] for concept in list_concepts(db_path, COURSE)
+            if concept["concept_name"] == concept_name
+        )
+        ensure_assignment_concept_tables(db_path)
+        with sqlite3.connect(db_path) as link_conn:
+            link_conn.execute(
+                "INSERT OR REPLACE INTO assignment_concept_links VALUES (?, ?)",
+                (assignment_id, concept_id),
+            )
 
 
 def _add_activity(db_path, student_id, kind, payload, ts):
@@ -254,6 +278,16 @@ def _seed_profiles(db_path):
     _add_graded(db_path, "student-a", "asg-a2",
                 "Customer Segmentation Analysis", 92,
                 "Clear segmentation logic.", "2026-10-12T10:00:00")
+    for index, score in enumerate((94, 91), start=3):
+        _add_graded(db_path, "student-a", f"asg-a{index}",
+                    "Business Model Repeated Errors", score,
+                    "Consistent business model reasoning.",
+                    f"2026-10-{10 + index:02d}T10:00:00")
+    for index, score in enumerate((90, 93), start=1):
+        _add_graded(db_path, "student-a", f"asg-a-seg-{index}",
+                    "Customer Segmentation Task", score,
+                    "Consistent segmentation reasoning.",
+                    f"2026-10-{20 + index:02d}T10:00:00")
     _add_question(db_path, "student-a",
                   "How do I connect the value proposition to revenue streams?",
                   "2026-10-01T09:00:00")
@@ -274,6 +308,11 @@ def _seed_profiles(db_path):
     _add_graded(db_path, "student-b", "asg-b1",
                 "Financial Planning Practical Task", 55,
                 "Weak assumptions, missing cash-flow reasoning.", "2026-10-14T12:00:00")
+    for index, score in enumerate((52, 48), start=2):
+        _add_graded(db_path, "student-b", f"asg-b{index}",
+                    "Financial Planning Practical Task", score,
+                    "Repeated cash-flow reasoning issues.",
+                    f"2026-10-{14 + index:02d}T12:00:00")
 
     # Student C: repeated errors, many questions, pre/post scores.
     for i in range(8):
@@ -283,6 +322,12 @@ def _seed_profiles(db_path):
                       f"2026-10-{10 + i:02d}T10:00:00")
     _add_graded(db_path, "student-c", "asg-c1",
                 "Business Model Draft", 40, "Major gaps.", "2026-10-15T10:00:00")
+    _add_graded(db_path, "student-c", "asg-c1-repeat-a",
+                "Business Model Repeated Errors", 45,
+                "Repeated major gaps.", "2026-10-17T10:00:00")
+    _add_graded(db_path, "student-c", "asg-c1-repeat-b",
+                "Business Model Repeated Errors", 50,
+                "Repeated major gaps.", "2026-10-18T10:00:00")
     _add_graded(db_path, "student-c", "asg-c2",
                 "Market Validation Report", 45, "Validation logic incorrect.",
                 "2026-10-16T10:00:00")
@@ -312,6 +357,15 @@ def test_concept_map_crud(db):
         set_concept(db, COURSE, "  ", "No lecture")
 
 
+def test_learning_criterion_is_persisted_and_returned(db):
+    concept_id = set_concept(
+        db, COURSE, "Lecture 4", "Market Validation",
+        ["validation"], learning_criterion="Validate assumptions with evidence.",
+    )
+    saved = next(c for c in list_concepts(db, COURSE) if c["concept_id"] == concept_id)
+    assert saved["learning_criterion"] == "Validate assumptions with evidence."
+
+
 # ---------------------------------------------------------------------------
 # Evidence collection
 # ---------------------------------------------------------------------------
@@ -320,7 +374,7 @@ def test_evidence_collection_ids_and_counts(db):
     bundle = collect_student_evidence(db, "student-a", COURSE)
     ids = [e["id"] for e in bundle["evidence"]]
     assert ids == [f"EV-{i}" for i in range(1, len(ids) + 1)]
-    assert bundle["counts"]["submission_grade"] == 2
+    assert bundle["counts"]["submission_grade"] == 6
     assert bundle["counts"]["chat_question"] == 2
     assert bundle["display_name"] == "Anna Strong"
     graded = [e for e in bundle["evidence"] if e["type"] == "submission_grade"]
@@ -350,7 +404,7 @@ def test_student_a_strong_independent(db):
     assert report["overview"]["status_counts"]["mastered"] == 2
     assert len(report["strengths"]) == 2
     assert report["method"] == "rules_only"
-    assert report["overview"]["evidence_total"] == 5
+    assert report["overview"]["evidence_total"] == 9
 
 
 def test_student_b_definitions_but_weak_application(db):
@@ -359,7 +413,7 @@ def test_student_b_definitions_but_weak_application(db):
     # Chat questions about definitions must NOT produce mastery.
     assert _status_by_name(report, "Business Model") == "insufficient_evidence"
     assert _status_by_name(report, "Customer Segmentation") == "insufficient_evidence"
-    # The practical task grade is below the developing band.
+    # Three consistently low official grades support a learning-gap status.
     assert _status_by_name(report, "Financial Planning") == "needs_support"
     assert report["strengths"] == []
     assert any(g["concept"] == "Financial Planning" for g in report["gaps"])
@@ -369,7 +423,7 @@ def test_student_c_repeated_errors(db):
     _seed_profiles(db)
     report = DiagnosticService(db).generate_report(COURSE, "student-c", use_llm=False)
     assert _status_by_name(report, "Business Model") == "needs_support"
-    assert _status_by_name(report, "Customer Segmentation") == "needs_support"
+    assert _status_by_name(report, "Customer Segmentation") == "insufficient_evidence"
     assert report["behavior"]["chat_questions"] == 8
     assert report["overview"]["pre_score"] == 40
     assert report["overview"]["post_score"] == 55
@@ -492,11 +546,12 @@ def test_llm_narrative_uses_teacher_guidance(db):
 
     assert report["method"] == "rules_llm"
     assert report["teacher_guidance_used"] is True
-    assert "solid understanding" in report["overview"]["summary"]
+    assert "solid understanding" in report["model_summary"]
     assert "guiding questions" in fake.calls[0]["user"]
     assert "TEACHER GUIDANCE" in fake.calls[0]["user"]
     assert "PRELIMINARY" in fake.calls[0]["system"]
     assert report["labels"]["status"]["mastered"] == "Mastered"
+    assert report["teacher_guidance_prompt_id"]
 
 
 def test_llm_guardrails_reject_invented_evidence(db):
@@ -527,9 +582,35 @@ def test_llm_guardrails_reject_invented_evidence(db):
     assert rows["Business Model"]["status"] != "mastered"
     # No cited evidence -> deterministic baseline is kept.
     assert rows["Customer Segmentation"]["status"] == "insufficient_evidence"
-    # A graded citation exists but is below the mastery band -> not mastered.
-    assert rows["Financial Planning"]["status"] == "developing"
+    # LLM statuses are suggestions only; deterministic score bands decide.
+    assert rows["Financial Planning"]["status"] == "needs_support"
+    assert rows["Financial Planning"]["model_suggested_status"] == "mastered"
     assert graded_id in rows["Financial Planning"]["evidence_ids"]
+    # Evidence that did not map to the concept is not attributed to it.
+    assert graded_id not in rows["Business Model"]["evidence_ids"]
+
+
+def test_conflicting_scores_are_explicit_and_lower_confidence(db):
+    _add_graded(
+        db, "student-a", "asg-seg-high", "Customer Segmentation Task",
+        95, "Strong application.", "2026-10-25T10:00:00",
+    )
+    _add_graded(
+        db, "student-a", "asg-seg-low", "Customer Segmentation Task",
+        45, "Needs a clearer segmentation rationale.", "2026-10-26T10:00:00",
+    )
+
+    report = DiagnosticService(db).generate_report(
+        COURSE, "student-a", use_llm=False,
+    )
+    segmentation = next(
+        row for row in report["concepts"]
+        if row["concept"] == "Customer Segmentation"
+    )
+    assert segmentation["status"] == "insufficient_evidence"
+    assert segmentation["conflicting_evidence"] is True
+    assert segmentation["confidence"] == "low"
+    assert "Conflicting score bands" in segmentation["evidence_explanation"]
 
 
 def test_llm_failure_falls_back_to_rules(db):

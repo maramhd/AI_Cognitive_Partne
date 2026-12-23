@@ -8,10 +8,8 @@ All extracted images are written to the local filesystem under the
 course's material directory; only metadata and file references are stored
 in SQLite (see FAISSVectorStore.register_image).
 
-This module does NOT perform visual understanding. Visual descriptions
-require a compatible vision-language model (VLM); until one is approved
-and installed, images are indexed via OCR text and metadata only, and the
-absence of visual understanding is reported clearly.
+OCR is performed locally with Tesseract or RapidOCR. Visual descriptions
+are added when a compatible local vision-language model is available.
 """
 
 import hashlib
@@ -33,6 +31,15 @@ from src.document_processing.doc_processor import DocumentChunk
 logger = logging.getLogger(__name__)
 
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
+
+# Vision availability is checked once per process — avoids an HTTP round-trip
+# to Ollama for every image in a document.
+_VISION_CHECKED = False
+_VISION_AVAILABLE = False
+# Short timeout for vision calls during document processing (seconds).
+# The default OLLAMA_REQUEST_TIMEOUT of 120 s per image would stall
+# ingestion for many minutes on image-heavy documents.
+_VISION_TIMEOUT_SECONDS = 15
 
 
 @dataclass
@@ -64,13 +71,23 @@ def _stable_image_id(source_file: str, page: Optional[int],
 
 
 def _ocr_text(image: Image.Image) -> str:
-    if pytesseract is None:
-        return ""
+    if pytesseract is not None:
+        try:
+            text = pytesseract.image_to_string(image).strip()
+            if text:
+                return text
+        except Exception as e:
+            logger.info("Tesseract OCR unavailable for embedded image: %s", e)
     try:
-        return pytesseract.image_to_string(image).strip()
+        import numpy as np
+        from rapidocr_onnxruntime import RapidOCR
+
+        result, _ = RapidOCR()(np.array(image.convert("RGB")))
+        if result:
+            return "\n".join(str(item[1]) for item in result).strip()
     except Exception as e:
-        logger.warning(f"OCR failed: {e}")
-        return ""
+        logger.warning("RapidOCR failed for embedded image: %s", e)
+    return ""
 
 
 def _generate_vision_description(image: Image.Image, image_path: Optional[Path] = None) -> str:
@@ -91,46 +108,61 @@ def _generate_vision_description(image: Image.Image, image_path: Optional[Path] 
     import tempfile
     import os
 
+    # Check vision availability once and cache it — avoids an HTTP round-trip
+    # to Ollama for every single image in a document.
+    global _VISION_CHECKED, _VISION_AVAILABLE
+    if not _VISION_CHECKED:
+        try:
+            from src.llm.local_llm import LocalLLM
+            _llm_probe = LocalLLM()
+            _VISION_AVAILABLE = _llm_probe.is_vision_available()
+        except Exception:
+            _VISION_AVAILABLE = False
+        _VISION_CHECKED = True
+
+    if not _VISION_AVAILABLE:
+        return ""
+
     try:
         from src.llm.local_llm import LocalLLM
         llm = LocalLLM()
-        if not llm.is_vision_available():
-            return ""
+        # Use a short timeout for vision during document processing — the
+        # default 120 s per image would stall ingestion for minutes.
+        original_timeout = llm.ollama.timeout
+        llm.ollama.timeout = _VISION_TIMEOUT_SECONDS
+        try:
+            if image_path is None:
+                try:
+                    fd, temp_path = tempfile.mkstemp(suffix=".png")
+                    os.close(fd)
+                    image.save(temp_path, format="PNG")
+                    image_path = Path(temp_path)
+                except Exception as e:
+                    logger.warning(f"Could not save temp image for vision: {e}")
+                    return ""
+            try:
+                response = llm.generate_with_image(
+                    prompt="Describe this image in detail. What does it show? What text, charts, diagrams, or visual elements are present?",
+                    image_path=str(image_path),
+                    max_tokens=256,
+                    temperature=0.1,
+                )
+                if response.success:
+                    return response.content.strip()
+                return ""
+            except Exception as e:
+                logger.warning(f"Vision description failed: {e}")
+                return ""
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.unlink(temp_path)
+                    except Exception:
+                        pass
+        finally:
+            llm.ollama.timeout = original_timeout
     except Exception:
         return ""
-
-    # Save image to a temp file if no path provided
-    temp_path = None
-    if image_path is None:
-        try:
-            fd, temp_path = tempfile.mkstemp(suffix=".png")
-            os.close(fd)
-            image.save(temp_path, format="PNG")
-            image_path = Path(temp_path)
-        except Exception as e:
-            logger.warning(f"Could not save temp image for vision: {e}")
-            return ""
-
-    try:
-        response = llm.generate_with_image(
-            prompt="Describe this image in detail. What does it show? What text, charts, diagrams, or visual elements are present?",
-            image_path=str(image_path),
-            max_tokens=256,
-            temperature=0.1,
-        )
-        if response.success:
-            return response.content.strip()
-        return ""
-    except Exception as e:
-        logger.warning(f"Vision description failed: {e}")
-        return ""
-    finally:
-        # Clean up temp file
-        if temp_path and os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except Exception:
-                pass
 
 
 def _save_image(image: Image.Image, destination: Path) -> str:

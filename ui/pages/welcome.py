@@ -33,8 +33,6 @@ from ui.navigation import (
     ROLE_SUBTITLES,
     set_user,
     clear_user,
-    is_demo_mode,
-    set_demo_mode,
     is_authenticated,
 )
 from src.security.user_manager import (
@@ -42,17 +40,15 @@ from src.security.user_manager import (
     create_user,
     get_user_by_username,
 )
+from src.core.config import production_db_path
 
 # ---------------------------------------------------------------------------
 # Database path resolver
 # ---------------------------------------------------------------------------
 
 def _resolve_db_path() -> str:
-    """Resolve the active database path based on demo mode."""
-    if is_demo_mode():
-        from demo_db_manager import DEMO_DB_PATH
-        return str(DEMO_DB_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    """Resolve the one primary database path."""
+    return production_db_path()
 
 
 def _validate_password(password: str) -> tuple[bool, str]:
@@ -117,45 +113,11 @@ def _render_auth_form() -> None:
         unsafe_allow_html=True,
     )
 
-    # Environment selector (Demo / Production)
-    label("Environment")
-    env_cols = st.columns(2, gap="small")
-    with env_cols[0]:
-        if st.button(
-            "Demo",
-            key="welcome_env_demo",
-            type="primary" if is_demo_mode() else "secondary",
-            use_container_width=True,
-        ):
-            set_demo_mode(True)
-            st.rerun()
-    with env_cols[1]:
-        if st.button(
-            "Production",
-            key="welcome_env_prod",
-            type="secondary" if is_demo_mode() else "primary",
-            use_container_width=True,
-        ):
-            set_demo_mode(False)
-            st.rerun()
-
-    if not is_demo_mode():
-        notice(
-            "Production mode uses the platform database. Changes affect real platform data.",
-            variant="warning",
-        )
-    if is_demo_mode():
-        notice(
-            "Running in DEMO mode. All data is isolated in the demo database. "
-            "Use the demonstration credentials below.",
-            variant="info",
-        )
-
     username = text_input(
         label_text="Username",
         key="welcome_username",
         value=st.session_state.get("welcome_username", ""),
-        placeholder="demo_teacher",
+        placeholder="Enter your username",
     )
     password = st.text_input(
         "Password",
@@ -222,23 +184,6 @@ def _render_auth_form() -> None:
     ):
         _handle_authentication(role, username, password, register)
 
-    # Demo credentials hint
-    if is_demo_mode():
-        st.markdown(
-            "<div class='acp-auth-creds'>"
-            "<div class='acp-auth-creds__title'>Demo Credentials</div>"
-            "<div class='acp-auth-creds__row'>"
-            "&bull; Teacher: <b>demo_teacher</b> / <b>TeacherDemo2026!</b></div>"
-            "<div class='acp-auth-creds__row'>"
-            "&bull; Student A: <b>demo_student1</b> / <b>StudentDemo2026!</b></div>"
-            "<div class='acp-auth-creds__row'>"
-            "&bull; Student B: <b>demo_student2</b> / <b>StudentDemo2026!</b></div>"
-            "<div class='acp-auth-creds__note'>"
-            "DEMONSTRATION CREDENTIALS ONLY - NOT FOR PRODUCTION</div>"
-            "</div>",
-            unsafe_allow_html=True,
-        )
-
     st.markdown(
         "<div class='acp-auth-form__foot'>"
         "<span class='acp-auth-form__foot-dot'></span>"
@@ -254,6 +199,12 @@ def _handle_authentication(role: str, username: str, password: str,
                            register: bool) -> None:
     """Handle sign-in / registration logic."""
     db_path = _resolve_db_path()
+    if not Path(db_path).is_file():
+        st.error(
+            "The application database was not found. No database was created. "
+            "Check ACP_DATA_DIR and initialize the primary database explicitly."
+        )
+        return
 
     try:
         if role == "student" and register:
@@ -271,7 +222,7 @@ def _handle_authentication(role: str, username: str, password: str,
                 st.error("Registration succeeded but login failed. Please try again.")
                 return
             st.success(f"Account created for {username}.")
-            _set_session(user, demo_mode=is_demo_mode())
+            _set_session(user)
             st.rerun()
         else:
             # Login (teacher, administrator, or student without registration)
@@ -287,7 +238,7 @@ def _handle_authentication(role: str, username: str, password: str,
                     f"'{db_role}'. Please select the correct role."
                 )
                 return
-            _set_session(user, demo_mode=is_demo_mode())
+            _set_session(user)
             st.rerun()
     except Exception as e:
         st.error(f"Authentication error: {e}")

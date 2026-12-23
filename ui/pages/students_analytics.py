@@ -46,7 +46,8 @@ def _get_db_path() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_DB_PATH
         return str(DEMO_DB_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    from src.core.config import production_db_path
+    return production_db_path()
 
 
 def _query(db_path: str, sql: str, params=()) -> list:
@@ -64,7 +65,7 @@ def _teacher_courses(db_path: str, teacher_id: str) -> list:
     return _query(
         db_path,
         """SELECT course_id, title FROM courses
-           WHERE owner_user_id = ? AND status IN ('active', 'published')
+           WHERE owner_user_id = ?
            ORDER BY title""",
         (teacher_id,),
     )

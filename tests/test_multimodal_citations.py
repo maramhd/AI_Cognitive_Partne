@@ -109,6 +109,69 @@ class TestMultimodalCitations(unittest.TestCase):
         self.assertEqual(sources[0]["visual_analysis"], "A labelled ETL diagram")
         self.assertEqual(sources[0]["location"], "Visual analysis + OCR text")
 
+    def test_stored_image_report_is_reused_for_cited_answers(self):
+        rag = RAGGenerator.__new__(RAGGenerator)
+        result = {
+            "id": "chunk-image",
+            "score": 0.95,
+            "citation": {"source_file": "ETL.png", "source_type": "png"},
+            "metadata": {
+                "academic_image_report": "## 1. النص المستخرج\nETL",
+                "diagram_components": [{"id": "extract", "label": "Extract"}],
+                "diagram_connections": [{
+                    "source_id": "extract",
+                    "target_id": "load",
+                    "direction": "source_to_target",
+                }],
+                "uncertain_elements": [],
+            },
+        }
+        sources = [{
+            "chunk_id": "chunk-image",
+            "reference": "[1]",
+            "source_type": "png",
+            "source_file": "ETL.png",
+        }]
+
+        note = rag._build_visual_notes(
+            "ما معنى مراحل ETL؟",
+            [result],
+            sources,
+            file_reader=lambda *_args: b"unused",
+        )
+
+        self.assertIn("STORED IMAGE ANALYSIS [1]", note)
+        self.assertIn("النص المستخرج", note)
+        self.assertIn("VERIFIED COMPONENTS", note)
+        self.assertIn("VERIFIED RELATIONS", note)
+        self.assertTrue(sources[0]["visual_analysis_available"])
+
+    def test_academic_report_is_added_to_image_retrieval_context(self):
+        rag = RAGGenerator.__new__(RAGGenerator)
+        report = "## 2. تحليل عناصر المخطط\nExtract → Transform"
+        result = {
+            "id": "chunk-image",
+            "score": 0.9,
+            "content": "[Image: ETL.png] OCR text",
+            "citation": {
+                "source_file": "ETL.png",
+                "source_type": "png",
+                "chunk_index": 0,
+            },
+            "metadata": {
+                "image_width": 1366,
+                "image_height": 768,
+                "ocr_text": "Extract Transform",
+                "academic_image_report": report,
+            },
+        }
+
+        context, sources = rag._format_context_with_citations([result], 5, 4000)
+
+        self.assertIn("IMAGE STUDENT REPORT", context)
+        self.assertIn(report, context)
+        self.assertEqual(sources[0]["academic_image_report"], report)
+
     def test_timed_video_chunks_outrank_frame_index(self):
         results = [
             {

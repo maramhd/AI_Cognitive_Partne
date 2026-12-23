@@ -12,7 +12,8 @@ Stage 6: collapsible course/lecture interface.
 - Video and audio materials are shown with media players and timestamp info.
 """
 
-from typing import Any, Dict, Optional
+import html
+from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
@@ -34,8 +35,22 @@ from ui.navigation import (
     is_demo_mode,
     require_role,
 )
-from src.analytics.activity_service import record_activity
+from src.analytics.activity_service import (
+    get_latest_video_watch_seconds,
+    record_activity,
+)
+from src.courses.material_catalog import (
+    category_label,
+    category_of,
+    session_type_label,
+    session_type_of,
+)
 from src.security.security import VIDEO_EXTENSIONS
+
+
+def _escape_html_text(value: Any) -> str:
+    """Escape persisted/user-provided text before embedding it in HTML."""
+    return html.escape(str(value or ""), quote=True)
 
 
 def _get_db_path() -> str:
@@ -43,7 +58,8 @@ def _get_db_path() -> str:
         from demo_db_manager import DEMO_DB_PATH
         return str(DEMO_DB_PATH)
     from pathlib import Path
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    from src.core.config import production_db_path
+    return production_db_path()
 
 
 def _record_activity(student_id: str, course_id: str, activity_type: str,
@@ -58,6 +74,28 @@ def _record_activity(student_id: str, course_id: str, activity_type: str,
     except Exception:
         # Activity logging is best-effort and never blocks learning.
         pass
+
+
+def _save_video_watch_from_state(
+    student_id: str,
+    course_id: str,
+    doc_id: str,
+    filename: str,
+    widget_key: str,
+) -> None:
+    """Persist the video watch position automatically when the student edits it."""
+    try:
+        minutes = int(st.session_state.get(widget_key, 0) or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    _record_activity(
+        student_id, course_id, "video_watch_seconds",
+        {
+            "doc_id": doc_id,
+            "filename": filename,
+            "watch_seconds": max(0, minutes) * 60,
+        },
+    )
 
 
 def _on_download_clicked(db_path: str, student_id: str, course_id: str,
@@ -116,99 +154,144 @@ def _media_type_badge(source_type: str) -> str:
     return "outline", "Document"
 
 
-def _render_material_search(pipeline: Optional[Dict[str, Any]], service,
-                            student_id: str, course_id: str) -> None:
-    """Search and topic-navigate approved materials in one course."""
-    search_key = f"ml_search_{course_id}"
-    st.text_input(
-        "Search this course by title, topic, or meaning",
-        key=search_key,
-        placeholder="e.g. value proposition, market segmentation, business model canvas",
+def _material_matches(material: Dict[str, Any], needle: str) -> bool:
+    """Ctrl+F-style match over a material's visible labels and topics."""
+    metadata = material.get("metadata") or {}
+    category = category_of(metadata)
+    haystack = " ".join(
+        str(value or "")
+        for value in (
+            material.get("filename"),
+            material.get("description"),
+            material.get("topic"),
+            _material_topic(material),
+            metadata.get("description"),
+            metadata.get("topic"),
+            category,
+            category_label(category) if category else "",
+            session_type_label(session_type_of(metadata)),
+        )
+    ).lower()
+    return needle in haystack
+
+
+def _session_order(material: Dict[str, Any]) -> int:
+    """Sort lecture materials before practical ones, then general."""
+    session = session_type_of((material.get("metadata") or {}))
+    return {"lecture": 0, "practical": 1}.get(session, 2)
+
+
+def _group_materials(
+    db_path: str, course_id: str, materials: List[Dict[str, Any]]
+) -> List[Any]:
+    """Group student-visible materials by module (unit) and topic (lesson).
+
+    Uses the teacher's published outline and placements. Materials without a
+    valid placement stay available in their own group instead of disappearing.
+    """
+    from src.courses.course_structure_service import (
+        list_course_structure_for_student,
+        list_material_links_for_student,
     )
 
-    materials = service.list_student_materials(student_id, course_id)
-    topics = sorted({_material_topic(item) for item in materials if _material_topic(item) != "General"})
-    if topics:
-        st.caption("Topic shortcuts: " + " | ".join(topics[:12]))
-        topic_cols = st.columns(min(4, len(topics[:8])))
-        for index, topic in enumerate(topics[:8]):
-            with topic_cols[index % len(topic_cols)]:
-                if button(topic, key=f"ml_topic_{course_id}_{index}", variant="secondary", full_width=True):
-                    st.session_state[search_key] = topic
-                    st.rerun()
+    try:
+        structure = list_course_structure_for_student(db_path, course_id)
+        links = list_material_links_for_student(db_path, course_id)
+    except Exception:
+        structure, links = [], {}
 
-    query = str(st.session_state.get(search_key, "") or "").strip()
-    if len(query) < 3:
-        return
-
-    needle = query.lower()
-    matches: Dict[str, str] = {}
-    for material in materials:
-        haystack = " ".join(
-            str(value or "")
-            for value in (
-                material.get("filename"),
-                material.get("description"),
-                material.get("topic"),
-                _material_topic(material),
-                (material.get("metadata") or {}).get("description"),
-            )
-        ).lower()
-        if needle in haystack:
-            matches[str(material.get("doc_id"))] = "text match"
-
-    # Semantic retrieval uses the same course/approval/publication filters as
-    # the AI assistant. Compatibility is checked first so an old index cannot
-    # silently return unrelated results.
-    if pipeline:
-        try:
-            embedding_generator = pipeline.get("embedding_generator")
-            vector_db = pipeline.get("vector_db")
-            active_model = embedding_generator.get_model_name()
-            stored_models = vector_db.get_embedding_models(course_id=course_id)
-            incompatible = {
-                model or "<unknown>" for model in stored_models if model != active_model
-            }
-            if incompatible:
-                st.caption(
-                    "Semantic search is paused until this course index is rebuilt "
-                    "with the active embedding model."
-                )
-            else:
-                query_vector = embedding_generator.generate_query_embedding(query)
-                semantic = vector_db.search(
-                    query_vector=query_vector,
-                    limit=10,
-                    course_id=course_id,
-                    governance_statuses=["approved"],
-                    approved_only=True,
-                )
-                for result in semantic:
-                    doc_id = str(result.get("doc_id") or "")
-                    if doc_id:
-                        matches.setdefault(doc_id, "semantic match")
-        except Exception as error:
-            st.caption(f"Semantic search unavailable: {error}")
-
-    st.markdown("**Search results**")
-    if not matches:
-        st.info("No approved materials matched this query.")
-        return
-    by_id = {str(item.get("doc_id")): item for item in materials}
-    for doc_id, reason in matches.items():
-        material = by_id.get(doc_id)
-        if not material:
+    by_doc = {
+        str(material.get("doc_id")): material for material in materials
+    }
+    lesson_buckets: Dict[str, List[str]] = {}
+    unit_buckets: Dict[str, List[str]] = {}
+    for doc_id, link in links.items():
+        if doc_id not in by_doc:
             continue
-        st.markdown(
-            f"- **{material.get('filename', 'Untitled')}** "
-            f"({reason}; topic: {_material_topic(material)})"
+        if link.get("lesson_id"):
+            lesson_buckets.setdefault(str(link["lesson_id"]), []).append(doc_id)
+        elif link.get("unit_id"):
+            unit_buckets.setdefault(str(link["unit_id"]), []).append(doc_id)
+
+    groups: List[Any] = []
+    covered: set = set()
+
+    def _sorted(doc_ids: List[str]) -> List[Dict[str, Any]]:
+        entries = [by_doc[doc_id] for doc_id in doc_ids]
+        return sorted(
+            entries,
+            key=lambda item: (
+                _session_order(item),
+                str(item.get("filename") or "").casefold(),
+            ),
         )
+
+    for unit in structure:
+        unit_label = str(unit.get("title") or "Unit")
+        for lesson in unit.get("lessons") or []:
+            doc_ids = lesson_buckets.get(str(lesson["lesson_id"]), [])
+            if not doc_ids:
+                continue
+            label = f"{unit_label} › {str(lesson.get('title') or 'Lesson')}"
+            groups.append((label, _sorted(doc_ids)))
+            covered.update(doc_ids)
+        unit_ids = unit_buckets.get(str(unit["unit_id"]), [])
+        if unit_ids:
+            groups.append((unit_label, _sorted(unit_ids)))
+            covered.update(unit_ids)
+
+    leftovers = [
+        str(doc_id)
+        for doc_id in by_doc
+        if doc_id not in covered and doc_id in links
+    ]
+    if leftovers:
+        groups.append(("Other module placements", _sorted(leftovers)))
+        covered.update(leftovers)
+
+    unplaced = [
+        str(doc_id) for doc_id in by_doc if doc_id not in covered
+    ]
+    if unplaced:
+        groups.append(("Not placed in the outline yet", _sorted(unplaced)))
+
+    return groups
+
+
+def _render_course_outline(db_path: str, course_id: str) -> None:
+    """Show the teacher-defined outline inside the course section."""
+    from src.assessment.concept_map_service import list_concepts
+    from src.courses.course_structure_service import list_course_structure_for_student
+
+    try:
+        units = list_course_structure_for_student(db_path, course_id)
+        concepts = list_concepts(db_path, course_id)
+    except Exception:
+        return
+    if not units and not concepts:
+        return
+    with st.expander("Course outline (units, lessons, concepts)"):
+        for unit in units:
+            st.markdown(
+                f"**{html.escape(str(unit.get('title') or 'Unit'))}**"
+            )
+            for lesson in unit.get("lessons") or []:
+                st.markdown(f"- {html.escape(str(lesson.get('title') or 'Lesson'))}")
+        if concepts:
+            st.markdown("**Concepts**")
+            for concept in concepts:
+                st.markdown(
+                    f"- {html.escape(str(concept.get('lecture_label') or 'General'))}: "
+                    f"{html.escape(str(concept.get('concept_name') or ''))}"
+                )
 
 
 def _render_materials(service, student_id: str, course_id: str,
-                      course_title: str) -> None:
+                      course_title: str,
+                      materials: Optional[List[Dict[str, Any]]] = None) -> None:
     """Render the collapsible lecture list for a single course."""
-    materials = service.list_student_materials(student_id, course_id)
+    if materials is None:
+        materials = service.list_student_materials(student_id, course_id)
     if not materials:
         st.info(
             "No approved and published materials are available in this course yet."
@@ -221,88 +304,123 @@ def _render_materials(service, student_id: str, course_id: str,
         unsafe_allow_html=True,
     )
 
-    for material in materials:
-        metadata = material.get("metadata", {}) or {}
-        filename = material.get("filename", "Untitled")
-        source_type = material.get("source_type", "document")
-        file_size = material.get("file_size", 0)
-        description = metadata.get("description") or metadata.get("topic") or ""
-        doc_id = material.get("doc_id", "")
-        total_pages = material.get("total_pages")
-        duration = metadata.get("video_duration") or metadata.get("audio_duration")
-
-        # Stable widget keys keyed off the document id.
-        open_key = f"open_material_{doc_id}"
-        download_key = f"download_material_{doc_id}"
-        preview_key = f"preview_open_{doc_id}"
-
-        variant, label = _media_type_badge(source_type)
-        type_class = f"acp-source-item--{source_type}"
-
-        with st.container(border=True):
+    groups = _group_materials(_get_db_path(), course_id, materials)
+    for group_label, entries in groups:
+        if len(groups) > 1:
             st.markdown(
-                f"""
-                <div class="acp-source-item {type_class}">
-                    <div style="flex:1;">
-                        <div style="font-weight:600;color:var(--acp-text);">{filename}</div>
-                        <div style="font-size:0.75rem;color:var(--acp-text-secondary);margin-top:2px;">
-                            {label} &bull; {_format_size(file_size)}
-                            {f" &bull; {total_pages} pages" if total_pages else ""}
-                            {f" &bull; {_format_duration(duration)}" if duration else ""}
-                        </div>
-                        {f"<div style='font-size:0.75rem;color:var(--acp-text-secondary);margin-top:4px;'>{description}</div>" if description else ""}
-                    </div>
-                </div>
-                """,
+                "<div style='font-weight:600;font-size:0.9rem;"
+                "color:var(--acp-text);margin:0.75rem 0 0.35rem 0;'>"
+                f"{_escape_html_text(group_label)}</div>",
+                unsafe_allow_html=True,
+            )
+        for material in entries:
+            _render_material_card(
+                service, student_id, course_id, course_title, material
+            )
+
+
+def _render_material_card(
+    service,
+    student_id: str,
+    course_id: str,
+    course_title: str,
+    material: Dict[str, Any],
+) -> None:
+    """Render one student-visible material (open/download actions)."""
+    metadata = material.get("metadata", {}) or {}
+    filename = material.get("filename", "Untitled")
+    source_type = material.get("source_type", "document")
+    file_size = material.get("file_size", 0)
+    description = metadata.get("description") or metadata.get("topic") or ""
+    safe_filename = _escape_html_text(filename)
+    safe_description = _escape_html_text(description)
+    doc_id = material.get("doc_id", "")
+    total_pages = material.get("total_pages")
+    duration = metadata.get("video_duration") or metadata.get("audio_duration")
+    category = category_of(metadata)
+    session_type = session_type_of(metadata)
+
+    # Stable widget keys keyed off the document id.
+    open_key = f"open_material_{doc_id}"
+    download_key = f"download_material_{doc_id}"
+
+    variant, label = _media_type_badge(source_type)
+
+    with st.container(border=True):
+        # Material header row: title + meta info
+        top_cols = st.columns([4, 1])
+        with top_cols[0]:
+            st.markdown(
+                f"<div style='font-weight:600;color:var(--acp-text);font-size:0.95rem;'>{safe_filename}</div>",
+                unsafe_allow_html=True,
+            )
+            meta_parts = [f"{label} &bull; {_format_size(file_size)}"]
+            if category:
+                meta_parts.append(category_label(category))
+            if session_type in {"lecture", "practical"}:
+                meta_parts.append(session_type_label(session_type))
+            if total_pages:
+                meta_parts.append(f"{total_pages} pages")
+            if duration:
+                meta_parts.append(_format_duration(duration))
+            st.caption(" &bull; ".join(meta_parts))
+            if description:
+                st.caption(safe_description)
+        with top_cols[1]:
+            st.markdown(
+                f"<div style='text-align:right;font-size:0.75rem;color:var(--acp-text-secondary);'>"
+                f"<span style='background:var(--acp-surface);padding:2px 6px;border-radius:4px;border:1px solid var(--acp-border);'>{variant}</span>"
+                f"</div>",
                 unsafe_allow_html=True,
             )
 
-            cols = st.columns([3, 1, 1, 1])
-            with cols[0]:
-                if button("Open", key=open_key, variant="secondary", full_width=True):
-                    _record_activity(
-                        student_id, course_id, "material_open",
-                        {"doc_id": doc_id, "filename": filename},
-                    )
-                    st.session_state["preview_doc_id"] = doc_id
-                    st.session_state["preview_course_id"] = course_id
-                    st.session_state["preview_course_title"] = course_title
-                    st.session_state["preview_filename"] = filename
-                    st.session_state["preview_doc_filename"] = filename
-                    st.rerun()
-            with cols[1]:
+        cols = st.columns([3, 1, 1, 1])
+        with cols[0]:
+            if button("Open", key=open_key, variant="secondary", full_width=True):
+                _record_activity(
+                    student_id, course_id, "material_open",
+                    {"doc_id": doc_id, "filename": filename},
+                )
+                st.session_state["preview_doc_id"] = doc_id
+                st.session_state["preview_course_id"] = course_id
+                st.session_state["preview_course_title"] = course_title
+                st.session_state["preview_filename"] = filename
+                st.session_state["preview_doc_filename"] = filename
+                st.rerun()
+        with cols[1]:
+            try:
+                file_bytes = service.read_student_file(student_id, doc_id)
+                st.download_button(
+                    "Download",
+                    data=file_bytes,
+                    file_name=filename,
+                    key=download_key,
+                    help=f"Download {filename}",
+                    use_container_width=True,
+                    on_click=_on_download_clicked,
+                    args=(_get_db_path(), student_id, course_id, doc_id, filename),
+                    type="secondary",
+                )
+            except Exception as error:
+                st.button(
+                    "Download",
+                    key=download_key,
+                    disabled=True,
+                    help=f"File unavailable: {error}",
+                    use_container_width=True,
+                )
+        with cols[2]:
+            # Audio player for audio materials
+            if source_type == "audio":
                 try:
                     file_bytes = service.read_student_file(student_id, doc_id)
-                    st.download_button(
-                        "Download",
-                        data=file_bytes,
-                        file_name=filename,
-                        key=download_key,
-                        help=f"Download {filename}",
-                        use_container_width=True,
-                        on_click=_on_download_clicked,
-                        args=(_get_db_path(), student_id, course_id, doc_id, filename),
-                    )
-                except Exception as error:
-                    st.button(
-                        "Download",
-                        key=download_key,
-                        disabled=True,
-                        help=f"File unavailable: {error}",
-                        use_container_width=True,
-                    )
-            with cols[2]:
-                # Audio player for audio materials
-                if source_type == "audio":
-                    try:
-                        file_bytes = service.read_student_file(student_id, doc_id)
-                        st.audio(file_bytes, format="audio/mpeg", key=f"audio_preview_{doc_id}")
-                    except Exception:
-                        st.caption("Audio unavailable")
-            with cols[3]:
-                st.write("")  # spacer
+                    st.audio(file_bytes, format="audio/mpeg", key=f"audio_preview_{doc_id}")
+                except Exception:
+                    st.caption("Audio unavailable")
+        with cols[3]:
+            st.write("")  # spacer
 
-            st.markdown("<div style='height:0.25rem;'></div>", unsafe_allow_html=True)
+        st.markdown("<div style='height:0.25rem;'></div>", unsafe_allow_html=True)
 
 
 def render(pipeline: Optional[Dict[str, Any]] = None) -> None:
@@ -365,7 +483,19 @@ def render(pipeline: Optional[Dict[str, Any]] = None) -> None:
             navigate("ai_workspace")
             st.rerun()
 
-    st.markdown('<div style="height:1.5rem;"></div>', unsafe_allow_html=True)
+    # One search box for the whole page (Ctrl+F behaviour): it filters the
+    # course sections and their materials by course/material name or topic.
+    st.text_input(
+        "Find a course, lecture, or topic on this page",
+        key="ml_page_search",
+        placeholder="Type a course, lecture name, or topic to filter this page",
+    )
+    page_query = str(st.session_state.get("ml_page_search", "") or "").strip()
+    needle = page_query.casefold()
+    if needle:
+        st.caption(f"Showing matches for “{page_query}”.")
+
+    st.markdown('<div style="height:1rem;"></div>', unsafe_allow_html=True)
 
     # My Courses - collapsible sections
     st.markdown(
@@ -379,22 +509,47 @@ def render(pipeline: Optional[Dict[str, Any]] = None) -> None:
 
     course_by_id = {course["course_id"]: course for course in courses}
 
+    visible_courses = []
+    materials_by_course: Dict[str, List[Dict[str, Any]]] = {}
     for course in courses:
+        course_id = course["course_id"]
+        course_title = course.get("title") or course_id
+        course_materials = service.list_student_materials(student_id, course_id)
+        if needle:
+            matched = [
+                material for material in course_materials
+                if _material_matches(material, needle)
+            ]
+            if needle in course_title.casefold():
+                matched = course_materials
+            if not matched:
+                continue
+            materials_by_course[course_id] = matched
+        visible_courses.append(course)
+
+    if needle and not visible_courses:
+        st.info("No course or material matched this search.")
+
+    for course in visible_courses:
         course_id = course["course_id"]
         course_title = course.get("title") or course_id
         # Track expansion state per course in session state.
         expanded_key = f"my_learning_course_expanded_{course_id}"
         st.session_state.setdefault(expanded_key, False)
 
-        with st.expander(course_title, expanded=st.session_state[expanded_key]):
+        with st.expander(course_title, expanded=st.session_state[expanded_key] or bool(needle)):
             # Update the expansion state when the user toggles.
             st.session_state[expanded_key] = True
-            _render_material_search(pipeline, service, student_id, course_id)
-            materials = service.list_student_materials(student_id, course_id)
+            _render_course_outline(_get_db_path(), course_id)
+            materials = materials_by_course.get(course_id)
+            if materials is None:
+                materials = service.list_student_materials(student_id, course_id)
             if not materials:
                 st.info("No approved and published materials in this course yet.")
             else:
-                _render_materials(service, student_id, course_id, course_title)
+                _render_materials(
+                    service, student_id, course_id, course_title, materials=materials
+                )
 
     page_close()
 
@@ -450,8 +605,8 @@ def _render_preview(pipeline: Optional[Dict[str, Any]]) -> None:
         f"""
         <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;'>
         <div>
-        <h1 style='font-weight:700;font-size:1.5rem;color:var(--acp-text);margin:0;'>{filename}</h1>
-        <div style='font-size:0.875rem;color:var(--acp-text-secondary);'>{course_title}</div>
+        <h1 style='font-weight:700;font-size:1.5rem;color:var(--acp-text);margin:0;'>{_escape_html_text(filename)}</h1>
+        <div style='font-size:0.875rem;color:var(--acp-text-secondary);'>{_escape_html_text(course_title)}</div>
         </div>
         </div>
         """,
@@ -522,13 +677,27 @@ def _render_preview(pipeline: Optional[Dict[str, Any]]) -> None:
         st.markdown("### Video Player")
         try:
             file_bytes = service.read_student_file(student_id, doc_id)
-            st.video(file_bytes, key="preview_video_player")
+            st.video(file_bytes)
         except Exception as error:
             st.error(f"Could not play video: {error}")
+        watched_minutes_key = f"video_minutes_{doc_id}"
+        saved_seconds = 0
+        try:
+            saved_seconds = get_latest_video_watch_seconds(
+                _get_db_path(), student_id, course_id or "", doc_id
+            )
+        except Exception:
+            saved_seconds = 0
+        saved_minutes = max(0, min(600, int(saved_seconds) // 60))
+        if watched_minutes_key not in st.session_state:
+            st.session_state[watched_minutes_key] = saved_minutes
         watched_minutes = st.number_input(
             "Minutes watched (self-reported)",
-            min_value=0, max_value=600, value=0, step=1,
-            key=f"video_minutes_{doc_id}",
+            min_value=0, max_value=600,
+            value=saved_minutes, step=1,
+            key=watched_minutes_key,
+            on_change=_save_video_watch_from_state,
+            args=(student_id, course_id or "", doc_id, filename, watched_minutes_key),
         )
         if button("Save watch time", key=f"video_watch_save_{doc_id}", variant="secondary"):
             _record_activity(
@@ -539,7 +708,7 @@ def _render_preview(pipeline: Optional[Dict[str, Any]]) -> None:
                     "watch_seconds": int(watched_minutes) * 60,
                 },
             )
-            caption("Watch time saved.")
+            caption("Watch time saved. It will be restored when you reopen this video.")
     else:
         # Non-PDF: explicit download only, clear explanation.
         st.info(

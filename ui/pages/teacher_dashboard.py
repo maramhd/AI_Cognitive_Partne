@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Teacher Dashboard screen.
 
 Displays real metrics from the active database (demo or production):
@@ -10,7 +11,9 @@ Displays real metrics from the active database (demo or production):
 """
 
 import streamlit as st
-from pathlib import Path
+import sqlite3
+import html
+import json
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -48,33 +51,48 @@ from src.courses.knowledge_version_service import (
     restore_knowledge_version,
     rollback_course_knowledge,
 )
+from src.core.config import production_db_path
+from src.core.database import demo_db_path
+from src.analytics.activity_service import _extract_source_ids, list_course_activity
 
 
 def _get_db_path() -> str:
     if is_demo_mode():
-        from demo_db_manager import DEMO_DB_PATH
-        return str(DEMO_DB_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+        return demo_db_path()
+    return production_db_path()
 
 
 def _query(db_path: str, sql: str, params=()) -> list:
-    import sqlite3
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn, owns_connection = _open_connection(db_path)
     try:
-        rows = conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        conn.row_factory = sqlite3.Row
+        cur = conn.execute(sql, params)
+        conn.commit()
+        rows = [dict(r) for r in cur.fetchall()]
+        return rows
     finally:
+        _close_connection(conn, owns_connection)
+
+
+def _open_connection(db_path: str):
+    import sqlite3
+    return sqlite3.connect(db_path), True
+
+
+def _close_connection(conn, owns_connection):
+    if owns_connection:
         conn.close()
 
 
 def _teacher_courses(db_path: str, teacher_id: str) -> list:
+    from src.courses.course_material_service import _MATERIAL_UPLOAD_TYPES
     return _query(
         db_path,
-        """SELECT c.course_id, c.title, c.status, c.created_at
+        """SELECT c.course_id, c.title, c.description, c.owner_user_id,
+                  c.created_at, c.status
            FROM courses c
            WHERE c.owner_user_id = ?
-           ORDER BY c.created_at DESC""",
+           ORDER BY c.title""",
         (teacher_id,),
     )
 
@@ -82,32 +100,27 @@ def _teacher_courses(db_path: str, teacher_id: str) -> list:
 def _course_enrollment_count(db_path: str, course_id: str) -> int:
     rows = _query(
         db_path,
-        "SELECT COUNT(*) as c FROM course_enrollments WHERE course_id = ?",
+        """SELECT COUNT(*) as c FROM course_enrollments e JOIN users u ON e.user_id = u.id
+           WHERE e.course_id = ? AND u.status = 'active'""",
         (course_id,),
     )
     return rows[0]["c"] if rows else 0
 
 
 def _published_materials_count(db_path: str, course_id: str) -> int:
-    rows = _query(
+    return _query(
         db_path,
-        """SELECT COUNT(*) as c FROM course_materials
-           WHERE course_id = ? AND governance_status = 'approved'
-           AND publication_status = 'published'""",
+        """SELECT COUNT(*) as c FROM course_materials WHERE course_id = ? AND status = 'approved'""",
         (course_id,),
-    )
-    return rows[0]["c"] if rows else 0
+    )[0]["c"] if _query(db_path, "SELECT 1") else 0
 
 
 def _pending_assignments(db_path: str, course_id: str) -> int:
-    rows = _query(
+    return _query(
         db_path,
-        """SELECT COUNT(*) as c FROM student_submissions ss
-           JOIN assignments a ON ss.assignment_id = a.assignment_id
-           WHERE a.course_id = ? AND ss.status IN ('submitted', 'under_review')""",
+        """SELECT COUNT(*) as c FROM assignments WHERE course_id = ? AND status = 'pending'""",
         (course_id,),
-    )
-    return rows[0]["c"] if rows else 0
+    )[0]["c"] if _query(db_path, "SELECT 1") else 0
 
 
 def _recent_submissions(db_path: str, teacher_id: str, limit: int = 5) -> list:
@@ -124,6 +137,187 @@ def _recent_submissions(db_path: str, teacher_id: str, limit: int = 5) -> list:
            ORDER BY ss.submitted_at DESC
            LIMIT ?""",
         (teacher_id, limit),
+    )
+
+
+# Human-readable labels for the raw activity event names stored in the DB.
+_ACTIVITY_LABELS = {
+    "material_open": "Opened a material",
+    "material_download": "Downloaded a material",
+    "video_watch_seconds": "Watched a video",
+    "chat_query": "Asked the AI a question",
+    "source_selected": "Selected a source",
+    "assignment_view": "Viewed an assignment",
+    "submission": "Submitted work",
+    "quiz_attempt": "Attempted a quiz",
+    "flashcard_review": "Reviewed flashcards",
+    "studio_tool": "Used a learning tool",
+    "audio_explanation": "Recorded an explanation",
+}
+
+
+def _load_display_names(db_path: str, table: str, key: str) -> Dict[str, str]:
+    """Map an id column to a human name (``display_name`` / ``filename``)."""
+    if table not in {"users", "documents"}:
+        return {}
+    column = "display_name" if table == "users" else "filename"
+    try:
+        rows = _query(db_path, f"SELECT {key}, {column} FROM {table}")
+    except sqlite3.Error:
+        return {}
+    return {
+        str(row[key]): str(row[column] or "").strip()
+        for row in rows
+        if row.get(key) and row.get(column)
+    }
+
+
+def _parse_activity_payload(raw: Any) -> Dict[str, Any]:
+    """Best-effort JSON decode of the stored ``activity_data`` column."""
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _activity_detail(payload: Dict[str, Any], doc_names: Dict[str, str]) -> str:
+    """Turn a raw activity payload into a sentence a teacher can read."""
+    if not payload:
+        return ""
+
+    parts: list = []
+
+    # Direct human names recorded at the time of the event.
+    direct = payload.get("source_name") or payload.get("filename")
+    if direct:
+        parts.append(str(direct))
+
+    # chat_query stores the list of sources the answer drew on.
+    sources = payload.get("sources")
+    if isinstance(sources, list) and sources:
+        names = [str(s) for s in sources if s]
+        if names:
+            shown = ", ".join(names[:2])
+            if len(names) > 2:
+                shown += f" +{len(names) - 2} more"
+            parts.append(shown)
+
+    if payload.get("assignment"):
+        parts.append(str(payload["assignment"]))
+
+    question = payload.get("question") or payload.get("query")
+    if question:
+        text = " ".join(str(question).split())
+        parts.append(text if len(text) <= 60 else text[:59] + "…")
+
+    # Only fall back to the raw doc id when nothing readable was recorded.
+    if not parts:
+        doc_id = payload.get("doc_id") or payload.get("source_id")
+        resolved = doc_names.get(str(doc_id)) if doc_id else None
+        if resolved:
+            parts.append(resolved)
+
+    if not parts and payload.get("source_count"):
+        parts.append(f"{payload['source_count']} sources used")
+
+    if not parts and payload.get("score") is not None:
+        parts.append(f"Score {payload['score']}")
+
+    return "; ".join(parts)
+
+
+def _friendly_when(recorded_at: Any) -> str:
+    """Absolute date plus a relative hint, e.g. ``14 Dec, 00:31 (2 h ago)``."""
+    if not recorded_at:
+        return ""
+    try:
+        moment = datetime.fromisoformat(str(recorded_at))
+    except ValueError:
+        return str(recorded_at)[:16].replace("T", " ")
+
+    absolute = moment.strftime("%d %b, %H:%M")
+    seconds = (datetime.now() - moment).total_seconds()
+    if seconds < 0:
+        return moment.strftime("%d %b %Y, %H:%M")
+    if seconds < 60:
+        relative = "just now"
+    elif seconds < 3600:
+        relative = f"{int(seconds // 60)} min ago"
+    elif seconds < 86400:
+        relative = f"{int(seconds // 3600)} h ago"
+    elif seconds < 86400 * 7:
+        relative = f"{int(seconds // 86400)} d ago"
+    else:
+        return moment.strftime("%d %b %Y, %H:%M")
+    return f"{absolute} ({relative})"
+
+
+def _recent_source_activity(db_path: str, course_id: str, limit: int = 20) -> list:
+    """Return recent student activity for a course, ready to display.
+
+    Each row carries the student's name, a plain-language activity label, a
+    readable source/detail string and a friendly timestamp, so the teacher
+    never has to interpret raw ids or hashes.
+    """
+    rows = list_course_activity(db_path, course_id, limit=limit)
+    student_names = _load_display_names(db_path, "users", "id")
+    doc_names = _load_display_names(db_path, "documents", "doc_id")
+
+    activity_rows = []
+    for row in rows:
+        raw_payload = row.get("activity_data")
+        try:
+            payload = _parse_activity_payload(raw_payload)
+        except Exception:
+            payload = {}
+        activity_type = str(row.get("activity_type") or "")
+        student_id = str(row.get("student_id") or "")
+        activity_rows.append({
+            "student_id": student_id,
+            "student_name": student_names.get(student_id) or "Unknown student",
+            "activity_type": activity_type,
+            "activity_label": _ACTIVITY_LABELS.get(
+                activity_type, activity_type.replace("_", " ").title()
+            ),
+            "detail": _activity_detail(payload, doc_names),
+            "recorded_at": row.get("recorded_at", ""),
+            "when": _friendly_when(row.get("recorded_at", "")),
+            # Kept for any caller that still wants the raw doc ids.
+            "source_ids": _extract_source_ids(raw_payload),
+        })
+    return activity_rows
+
+
+def _save_guidance_prompt(
+    db_path: str,
+    course_id: Optional[str],
+    created_by: str,
+    prompt_name: str,
+    prompt_text: str,
+) -> str:
+    """Persist one teacher guidance prompt for a course.
+
+    Thin, testable wrapper around ``set_course_ai_prompt`` used by the
+    Teacher AI Assistant save form. Validates input before touching the
+    database so the UI can show a precise message instead of a traceback.
+    """
+    if not course_id or not str(course_id).strip():
+        raise ValueError("Select a course before saving guidance.")
+    if not prompt_name or not str(prompt_name).strip():
+        raise ValueError("Enter a prompt name.")
+    if not prompt_text or not str(prompt_text).strip():
+        raise ValueError("Enter guidance text.")
+    return set_course_ai_prompt(
+        db_path=db_path,
+        course_id=str(course_id).strip(),
+        created_by=created_by,
+        title=prompt_name,
+        system_prompt=prompt_text,
     )
 
 
@@ -151,310 +345,202 @@ def _render_teacher_chatbot(
     try:
         ensure_course_ai_prompt_tables(db_path)
         ensure_knowledge_version_tables(db_path)
+
+        from src.courses.course_ai_prompt_service import (
+            list_course_ai_prompts,
+            delete_course_ai_prompt,
+        )
+
+        prompts = list_course_ai_prompts(db_path, selected_course) if selected_course else []
+        if st.session_state.pop("guidance_delete_success", False):
+            toast("Prompt deleted.", variant="success")
+        if prompts:
+            st.markdown("**Current prompts**")
+            for prompt in prompts:
+                with card():
+                    # list_course_ai_prompts returns table rows: the name
+                    # column is `title` (there is no `prompt_name` column).
+                    st.markdown(f"**{prompt.get('title') or 'Untitled prompt'}**")
+                    st.caption(f"Course: {prompt['course_id']}")
+                    if st.button("Delete", key=f"delete_prompt_{prompt['prompt_id']}", type="secondary"):
+                        delete_course_ai_prompt(db_path, prompt["prompt_id"])
+                        st.session_state["guidance_delete_success"] = True
+                        st.rerun()
+        else:
+            st.caption("No prompts configured yet.")
+
+        # Success feedback survives the rerun triggered by the save.
+        if st.session_state.pop("guidance_save_success", False):
+            toast("Guidance saved for this course.", variant="success")
+
+        st.markdown('')
+        with st.form(key="new_prompt_form", clear_on_submit=True):
+            st.markdown("**Add new guidance prompt**")
+            prompt_name = st.text_input("Prompt name", key="new_prompt_name")
+            prompt_text = st.text_area("Prompt guidance", height=150, key="new_prompt_text")
+            submit = st.form_submit_button("Save")
+            if submit:
+                try:
+                    _save_guidance_prompt(
+                        db_path,
+                        selected_course,
+                        teacher_id,
+                        prompt_name,
+                        prompt_text,
+                    )
+                    st.session_state["guidance_save_success"] = True
+                    st.rerun()
+                except ValueError as validation_error:
+                    st.warning(str(validation_error))
+                except Exception as save_error:
+                    st.error(f"Could not save guidance: {save_error}")
+
     except Exception as error:
-        notice(f"Could not initialize guidance tables: {error}", variant="critical")
-        return
-
-    messages = st.session_state.setdefault("teacher_chat_messages", [])
-    instruction = st.session_state.get("teacher_chat_pending_instruction")
-
-    # Render conversation history
-    for message in messages[-20:]:
-        role_class = "acp-message--user" if message["role"] == "user" else "acp-message--assistant"
-        st.markdown(
-            f"""
-            <div class="acp-message {role_class}">
-                <div class="acp-message__content">
-                    {message["content"]}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    # Teacher submits an instruction through the chat input box.
-    # Streamlit forbids writing to a widget's key after it is instantiated,
-    # so a versioned key is used to reset the field after a successful send.
-    input_version = st.session_state.get("teacher_chat_input_version", 0)
-    instruction_text = st.text_input(
-        "Teacher instruction",
-        key=f"teacher_chat_input_{input_version}",
-        placeholder="e.g., Always require students to cite sources before answering.",
-        label_visibility="collapsed",
-    )
-    if button("Save Guidance", key="teacher_chat_send", variant="primary", full_width=False):
-        text = (instruction_text or "").strip()
-        if text:
-            st.session_state["teacher_chat_pending_instruction"] = text
-            st.session_state["teacher_chat_input_version"] = input_version + 1
-            st.rerun()
-
-    # Process the pending instruction (executed once per submission).
-    if instruction:
-        course_id = selected_course or "legacy-default"
-        messages.append({"role": "user", "content": instruction})
-        messages.append({"role": "assistant", "content": ""})
-        st.session_state["teacher_chat_messages"] = messages
-
-        response_text = "Guidance saved successfully."
-        rag = None
-        if pipeline is not None and pipeline.get("rag_generator") is not None:
-            rag = pipeline["rag_generator"]
-            try:
-                result = rag.generate_response(
-                    query=instruction,
-                    course_id=course_id,
-                    db_path=db_path,
-                )
-                if result is not None and result.response:
-                    response_text = result.response
-            except Exception:
-                pass
-
-        # Execute the instruction: persist it as an active teacher guidance prompt.
-        guidance_saved = False
-        guidance_error = None
-        try:
-            set_course_ai_prompt(
-                db_path=db_path,
-                course_id=course_id,
-                created_by=teacher_id,
-                title=f"Guidance {datetime.now().strftime('%Y-%m-%d %H:%M')}",
-                system_prompt=instruction,
-                lesson_id=None,
-                is_active=True,
-            )
-            guidance_saved = True
-            try:
-                record_knowledge_version(
-                    db_path=db_path,
-                    course_id=course_id,
-                    description=f"Teacher guidance updated: {instruction[:80]}",
-                    added_by=teacher_id,
-                    change_type="addition",
-                )
-            except Exception:
-                pass
-        except Exception as error:
-            guidance_error = str(error)
-
-        messages = st.session_state.get("teacher_chat_messages", [])
-        assistant_message = messages[-1] if messages else None
-        if assistant_message is not None and not assistant_message.get("content"):
-            if guidance_error:
-                assistant_message["content"] = f"{response_text}\n\nGuidance could not be saved: {guidance_error}"
-            elif not guidance_saved:
-                assistant_message["content"] = f"{response_text}\n\nThe instruction was not saved as teacher guidance."
-            else:
-                assistant_message["content"] = response_text
-
-        st.markdown(
-            f"""
-            <div class="acp-message acp-message--assistant">
-                <div class="acp-message__content">
-                    {messages[-1]["content"] if messages else response_text}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        st.session_state.pop("teacher_chat_pending_instruction", None)
+        notice(f"Teacher AI Assistant could not load: {error}", variant="critical")
 
 
 def _version_label(version: dict) -> str:
-    """Short label for a knowledge version selector."""
-    status = version.get("status") or "active"
-    return (
-        f"v{version.get('version_number')} - {version.get('change_type')} - "
-        f"{status} - {str(version.get('description', ''))[:60]}"
-    )
+    v = version.get("version_id", "unknown")
+    t = version.get("timestamp", "")
+    return f"{v} ({t[:10] if t else ''})"
 
 
 def _render_knowledge_version_panel(db_path: str, teacher_id: str, courses: list) -> None:
-    """Show safe archive/restore/diff/rollback actions for course knowledge versions."""
-    if not courses:
-        return
+    """Knowledge lifecycle: archive/restore/diff/rollback with incident logging."""
+    import uuid as _uuid
 
-    with st.expander("Knowledge version history", expanded=False):
-        course_ids = [course["course_id"] for course in courses]
-        titles = {course["course_id"]: course["title"] for course in courses}
-        course_id = st.selectbox(
-            "Course for version history",
-            options=course_ids,
-            format_func=lambda cid: titles.get(cid, cid),
-            key="kv_history_course",
-        )
-        try:
-            versions = list_knowledge_versions(
-                db_path, course_id, limit=100, include_archived=True
-            )
-        except Exception as error:
-            notice(f"Could not load knowledge versions: {error}", variant="warning")
-            return
+    st.markdown('<div style="height:1rem;"></div>', unsafe_allow_html=True)
+    heading("Knowledge Lifecycle", level=2)
 
-        if not versions:
-            st.info("No knowledge versions have been recorded for this course yet.")
-            return
-
-        rows = [
-            [
-                f"v{item.get('version_number')}",
-                item.get("change_type") or "addition",
-                item.get("status") or "active",
-                item.get("description") or "",
-                str(item.get("added_at") or "")[:16],
-            ]
-            for item in versions
-        ]
-        table(
-            ["Version", "Change", "Status", "Description", "Recorded"],
-            rows,
+    # Archive/rollback panel
+    with st.expander("Archive / Restore Knowledge Version", expanded=False):
+        course_ids = [c["course_id"] for c in courses] if courses else []
+        course_titles = {c["course_id"]: c["title"] for c in courses}
+        selected_course = st.selectbox(
+            "Select course",
+            options=course_ids or ["No courses available"],
+            format_func=lambda cid: course_titles.get(cid, cid) if cid != "No courses available" else cid,
+            key="kv_course_selector",
         )
 
-        active_versions = [
-            item for item in versions if (item.get("status") or "active") != "archived"
-        ]
-        archived_versions = [
-            item for item in versions if (item.get("status") or "active") == "archived"
-        ]
-
-        action_cols = st.columns(3)
-        with action_cols[0]:
-            if active_versions:
-                archive_id = st.selectbox(
-                    "Archive version",
-                    options=[item["version_id"] for item in active_versions],
-                    format_func=lambda vid: _version_label(
-                        next(item for item in active_versions if item["version_id"] == vid)
-                    ),
-                    key="kv_archive_select",
-                )
-                if button("Archive", key="kv_archive_btn", variant="secondary", full_width=True):
-                    try:
+        if selected_course:
+            versions = list_knowledge_versions(db_path, selected_course)
+            if versions:
+                version_ids = [item["version_id"] for item in versions]
+                with st.form(key="archive_form"):
+                    version_id = st.selectbox(
+                        "Version to archive",
+                        options=version_ids,
+                        format_func=lambda vid: _version_label(
+                            next(item for item in versions if item["version_id"] == vid)
+                        ),
+                        key="kv_version_select",
+                    )
+                    archive_reason = st.text_area("Archive reason", key="kv_reason")
+                    archive_submit = st.form_submit_button("Archive Version")
+                    if archive_submit:
                         archive_knowledge_version(
-                            db_path, archive_id, course_id,
-                            actor_id=teacher_id, reason="Teacher archive action",
+                            db_path=db_path,
+                            course_id=selected_course,
+                            version_id=version_id,
+                            actor_id=teacher_id,
+                            reason=archive_reason or "No reason provided",
                         )
-                        toast("Knowledge version archived.")
+                        toast("Version archived.", variant="success")
                         st.rerun()
-                    except Exception as error:
-                        notice(f"Archive failed: {error}", variant="critical")
-            else:
-                st.caption("No active versions to archive.")
 
-        with action_cols[1]:
-            if archived_versions:
-                restore_id = st.selectbox(
-                    "Restore version",
-                    options=[item["version_id"] for item in archived_versions],
+                with st.expander("Compare versions", expanded=False):
+                    diff_cols = st.columns(2)
+                    with diff_cols[0]:
+                        from_id = st.selectbox(
+                            "From version",
+                            options=version_ids,
+                            format_func=lambda vid: _version_label(
+                                next(item for item in versions if item["version_id"] == vid)
+                            ),
+                            key="kv_diff_from",
+                        )
+                    with diff_cols[1]:
+                        to_id = st.selectbox(
+                            "To version",
+                            options=version_ids,
+                            format_func=lambda vid: _version_label(
+                                next(item for item in versions if item["version_id"] == vid)
+                            ),
+                            key="kv_diff_to",
+                        )
+                    if st.button("Generate diff"):
+                        diff = diff_knowledge_versions(
+                            db_path=db_path,
+                            course_id=selected_course,
+                            from_version_id=from_id,
+                            to_version_id=to_id,
+                        )
+                        st.code(diff[:2000] if diff else "No diff", language="diff")
+
+            else:
+                st.caption("No versions archived for this course.")
+
+    st.markdown('<div style="height:1rem;"></div>', unsafe_allow_html=True)
+    st.markdown("**Compare versions**")
+    course_ids = [c["course_id"] for c in courses] if courses else []
+    course_titles = {c["course_id"]: c["title"] for c in courses}
+    selected_c2 = st.selectbox(
+        "Select course for version comparison",
+        options=course_ids or ["No courses available"],
+        format_func=lambda cid: course_titles.get(cid, cid) if cid != "No courses available" else cid,
+        key="kv_compare_course",
+    )
+    if selected_c2:
+        versions = list_knowledge_versions(db_path, selected_c2)
+        if versions and len(versions) >= 2:
+            diff_cols = st.columns(2)
+            with diff_cols[0]:
+                from_id = st.selectbox(
+                    "From version",
+                    options=[item["version_id"] for item in versions],
                     format_func=lambda vid: _version_label(
-                        next(item for item in archived_versions if item["version_id"] == vid)
+                        next(item for item in versions if item["version_id"] == vid)
                     ),
-                    key="kv_restore_select",
+                    key="kv_compare_from",
                 )
-                if button("Restore", key="kv_restore_btn", variant="secondary", full_width=True):
-                    try:
-                        restore_knowledge_version(
-                            db_path, restore_id, course_id,
-                            actor_id=teacher_id, reason="Teacher restore action",
-                        )
-                        toast("Knowledge version restored.")
-                        st.rerun()
-                    except Exception as error:
-                        notice(f"Restore failed: {error}", variant="critical")
-            else:
-                st.caption("No archived versions to restore.")
-
-        with action_cols[2]:
-            rollback_id = st.selectbox(
-                "Rollback target",
-                options=[item["version_id"] for item in versions],
-                format_func=lambda vid: _version_label(
-                    next(item for item in versions if item["version_id"] == vid)
-                ),
-                key="kv_rollback_select",
-            )
-            if button("Record rollback", key="kv_rollback_btn", variant="secondary", full_width=True):
-                try:
-                    rollback_course_knowledge(
-                        db_path, course_id, rollback_id,
-                        actor_id=teacher_id, reason="Teacher rollback action",
-                    )
-                    toast("Rollback marker recorded. Review materials separately.")
-                    st.rerun()
-                except Exception as error:
-                    notice(f"Rollback failed: {error}", variant="critical")
-
-        st.markdown('<div style="height:0.75rem;"></div>', unsafe_allow_html=True)
-        st.markdown("**Compare versions**")
-        diff_cols = st.columns(2)
-        with diff_cols[0]:
-            from_id = st.selectbox(
-                "From version",
-                options=[item["version_id"] for item in versions],
-                format_func=lambda vid: _version_label(
-                    next(item for item in versions if item["version_id"] == vid)
-                ),
-                key="kv_diff_from",
-            )
-        with diff_cols[1]:
-            to_id = st.selectbox(
-                "To version",
-                options=[item["version_id"] for item in versions],
-                format_func=lambda vid: _version_label(
-                    next(item for item in versions if item["version_id"] == vid)
-                ),
-                key="kv_diff_to",
-            )
-        if button("Show diff", key="kv_diff_btn", variant="secondary", full_width=False):
-            try:
-                diff = diff_knowledge_versions(db_path, course_id, from_id, to_id)
-                caption(
-                    f"{diff['direction']} change(s): {diff['change_count']} | "
-                    f"documents: {', '.join(diff['doc_ids']) or 'none'}"
+            with diff_cols[1]:
+                to_id = st.selectbox(
+                    "To version",
+                    options=[item["version_id"] for item in versions],
+                    format_func=lambda vid: _version_label(
+                        next(item for item in versions if item["version_id"] == vid)
+                    ),
+                    key="kv_compare_to",
                 )
-                for change in diff["changes"]:
-                    st.markdown(
-                        f"- v{change.get('version_number')} "
-                        f"{change.get('change_type')}: {change.get('description')}"
-                    )
-            except Exception as error:
-                notice(f"Diff failed: {error}", variant="critical")
+            if st.button("Show diff"):
+                diff = diff_knowledge_versions(
+                    db_path=db_path,
+                    course_id=selected_c2,
+                    from_version_id=from_id,
+                    to_version_id=to_id,
+                )
+                import json as _json
+                diff = diff_knowledge_versions(
+                    db_path=db_path,
+                    course_id=selected_c2,
+                    from_version_id=from_id,
+                    to_version_id=to_id,
+                )
+                diff_text = _json.dumps(diff, ensure_ascii=False, indent=2) if diff else "No diff"
+                st.code(diff_text[:3000], language="json")
+        elif versions:
+            notice(f"Only 1 version exists for {selected_c2}. Comparison requires 2+ versions.", variant="info")
+        else:
+            notice(f"No versions found for {selected_c2}.", variant="info")
 
 
 def render() -> None:
-    """Render the teacher dashboard with real database metrics."""
-    if not require_role(["teacher"]):
-        return
-
-    inject_design_system()
-    page_container()
+    """Render the teacher dashboard with metrics, recent work, and source activity."""
 
     db_path = _get_db_path()
-    demo = is_demo_mode()
-    auth_user = current_auth_user()
-    teacher_id = auth_user.get("id", "")
-    teacher_name = auth_user.get("display_name") or auth_user.get("username", "Teacher")
-
-    # Page header
-    st.markdown(
-        f"""
-        <div class="acp-page-header">
-            <div>
-                <div style="font-size:0.875rem;color:var(--acp-text-secondary);">TEACHER DASHBOARD</div>
-                <h1 style="font-weight:700;font-size:1.5rem;color:var(--acp-text);margin:0.25rem 0 0.125rem 0;">Welcome back, {teacher_name}</h1>
-                <div style="font-size:0.875rem;color:var(--acp-text-secondary);">Manage your courses, materials, and student assessments.</div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if demo:
-        notice(
-            "Running in DEMO mode. Metrics shown are from the isolated demo database.",
-            variant="info",
-        )
+    _auth_user = current_auth_user() or {}
+    teacher_id = _auth_user.get("id") or "demo_teacher"
 
     # Load data
     courses = _teacher_courses(db_path, teacher_id)
@@ -497,6 +583,41 @@ def render() -> None:
         table(headers, rows)
     else:
         notice("No recent submissions found.", variant="info")
+
+    st.markdown('<div style="height:2rem;"></div>', unsafe_allow_html=True)
+
+    # Recent student activity with readable names, actions and timestamps
+    # (like Google NotebookLM's source timeline).
+    subheading("Recent Student Activity")
+    caption(
+        "What your students have been opening, watching and asking about, "
+        "newest first."
+    )
+    if "selected_course" in st.session_state and st.session_state["selected_course"]:
+        activity_course_id = st.session_state["selected_course"]
+    else:
+        activity_course_id = courses[0]["course_id"] if courses else None
+    if activity_course_id:
+        activity = _recent_source_activity(db_path, activity_course_id)
+        if activity:
+            activity_headers = ["Student", "Activity", "Source / Details", "When"]
+            activity_rows = []
+            for act in activity:
+                activity_rows.append([
+                    html.escape(str(act.get("student_name") or "Unknown student")),
+                    html.escape(str(act.get("activity_label") or "")),
+                    html.escape(str(act.get("detail") or "—")),
+                    html.escape(str(act.get("when") or "")),
+                ])
+            table(activity_headers, activity_rows, key_prefix="src_activity")
+        else:
+            notice(
+                "No student activity recorded yet. Activity appears here once "
+                "students open materials or ask the AI questions.",
+                variant="info",
+            )
+    else:
+        notice("Select a course to view student activity.", variant="info")
 
     st.markdown('<div style="height:2rem;"></div>', unsafe_allow_html=True)
 

@@ -42,14 +42,16 @@ def _get_db_path() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_DATA_DIR, DEMO_DB_PATH
         return str(DEMO_DB_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    from src.core.config import production_db_path
+    return production_db_path()
 
 
 def _get_data_dir() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_DATA_DIR
         return str(DEMO_DATA_DIR)
-    return str(Path(__file__).resolve().parents[2] / "data")
+    from src.core.config import data_dir
+    return str(data_dir())
 
 
 def _get_service() -> AssignmentService:
@@ -125,18 +127,10 @@ def render() -> None:
         conn = sqlite3.connect(_get_db_path())
         conn.row_factory = sqlite3.Row
         try:
-            course_columns = {
-                row["name"] for row in conn.execute("PRAGMA table_info(courses)")
-            }
-            available_statuses = (
-                " AND status IN ('active', 'published')"
-                if "status" in course_columns
-                else ""
-            )
             if user_role == "teacher":
                 rows = conn.execute(
                     "SELECT * FROM courses WHERE owner_user_id = ?"
-                    + available_statuses + " ORDER BY title",
+                    " ORDER BY title",
                     (user_id,),
                 ).fetchall()
             else:
@@ -187,6 +181,10 @@ def render() -> None:
             unsafe_allow_html=True,
         )
 
+        course_concepts = service.list_course_concepts(selected_course_id)
+        concept_options = [""] + [item["concept_id"] for item in course_concepts]
+        concept_labels = {item["concept_id"]: item["concept_name"] for item in course_concepts}
+
         # Create assignment form
         with st.form("create_assignment_form", clear_on_submit=True):
             st.markdown("**Create New Assignment**")
@@ -215,6 +213,25 @@ def render() -> None:
                 ["draft", "published"],
                 key="new_asg_status",
             )
+            new_concept_id = st.selectbox(
+                "Learning concept assessed (optional)",
+                options=concept_options,
+                format_func=lambda value: "Not linked" if not value else concept_labels[value],
+                key="new_asg_concept",
+                help="Linking a concept lets the diagnostic report trace graded work to this learning outcome.",
+            )
+            rubric_criterion = st.text_input(
+                "Grading criterion (optional)", key="new_asg_rubric_criterion",
+                placeholder="Evidence-based customer segmentation",
+            )
+            rubric_max_score = st.number_input(
+                "Criterion points", min_value=1, max_value=100, value=100,
+                key="new_asg_rubric_points",
+            )
+            rubric_description = st.text_area(
+                "Criterion description", key="new_asg_rubric_description",
+                placeholder="Describe what a satisfactory response demonstrates.",
+            )
             create_submitted = st.form_submit_button("Create Assignment", type="primary")
 
         if create_submitted:
@@ -230,6 +247,12 @@ def render() -> None:
                         deadline=new_deadline or None,
                         status=new_status,
                     )
+                    service.set_assignment_concept(aid, new_concept_id or None)
+                    if rubric_criterion.strip():
+                        service.create_rubric_criterion(
+                            aid, rubric_criterion.strip(), int(rubric_max_score),
+                            rubric_description.strip() or None,
+                        )
                     if admin_service:
                         try:
                             admin_service.record_activity(
@@ -308,6 +331,15 @@ def render() -> None:
                                 index=status_options.index(current_status),
                                 key=f"edit_asg_status_{asg['assignment_id']}",
                             )
+                            current_link = service.get_assignment_concept(asg["assignment_id"])
+                            current_link_id = (current_link or {}).get("concept_id", "")
+                            edit_concept_id = st.selectbox(
+                                "Learning concept assessed",
+                                options=concept_options,
+                                index=concept_options.index(current_link_id) if current_link_id in concept_options else 0,
+                                format_func=lambda value: "Not linked" if not value else concept_labels[value],
+                                key=f"edit_asg_concept_{asg['assignment_id']}",
+                            )
                             save_assignment = st.form_submit_button("Save assignment")
                         if save_assignment:
                             try:
@@ -318,6 +350,9 @@ def render() -> None:
                                     requirements=edit_requirements,
                                     deadline=edit_deadline or None,
                                     status=edit_status,
+                                )
+                                service.set_assignment_concept(
+                                    asg["assignment_id"], edit_concept_id or None
                                 )
                                 if admin_service:
                                     try:
@@ -479,6 +514,23 @@ def render() -> None:
             f"</div></div>",
             unsafe_allow_html=True,
         )
+
+        rubric_criteria = service.list_rubric_criteria(selected_asg_id)
+        linked_concept = service.get_assignment_concept(selected_asg_id)
+        if linked_concept:
+            caption(
+                "Assessed learning concept: "
+                f"{linked_concept['concept_name']} — "
+                f"{linked_concept.get('learning_criterion') or 'no criterion defined'}"
+            )
+        if rubric_criteria:
+            subheading("Grading criteria")
+            table(
+                ["Criterion", "Points", "Description"],
+                [[item["criterion"], str(item["max_score"]), item.get("description") or ""]
+                 for item in rubric_criteria],
+                key_prefix="assignment_rubric",
+            )
 
         left, right = st.columns([2, 1])
 

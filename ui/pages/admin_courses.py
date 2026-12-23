@@ -28,7 +28,8 @@ def _get_db_path() -> str:
     if is_demo_mode():
         from demo_db_manager import DEMO_DB_PATH
         return str(DEMO_DB_PATH)
-    return str(Path(__file__).resolve().parents[2] / "data" / "local_memory.db")
+    from src.core.config import production_db_path
+    return production_db_path()
 
 
 def _record_admin_activity(
@@ -55,20 +56,28 @@ def _render_course_materials(
         return
 
     service = pipeline["course_material_service"]
-    st.markdown("Upload PDFs to extract, embed, and index them for this course.")
+    st.markdown(
+        "Upload PDF, Word, PowerPoint, Excel, CSV, image, video, or audio "
+        "materials to extract and index them for this course."
+    )
     uploads = st.file_uploader(
-        "Course PDF materials",
-        type=["pdf"],
+        "Course materials",
+        type=[
+            "pdf", "docx", "pptx", "xlsx", "txt", "md", "csv",
+            "png", "jpg", "jpeg", "webp", "bmp", "tiff",
+            "mp4", "m4v", "mov", "avi", "mkv", "mpeg", "mpg",
+            "mp3", "wav", "m4a", "ogg", "aac", "webm", "flac", "opus", "wma",
+        ],
         accept_multiple_files=True,
         key=f"admin_course_upload_{course_id}",
     )
-    if st.button("Process selected PDFs", key=f"admin_process_materials_{course_id}"):
+    if st.button("Process selected materials", key=f"admin_process_materials_{course_id}"):
         if not uploads:
-            st.info("Select at least one PDF first.")
+            st.info("Select at least one course material first.")
         else:
             for uploaded in uploads:
                 try:
-                    result = service.import_pdf(
+                    result = service.import_document(
                         uploaded.name, uploaded.getvalue(), course_id
                     )
                     document = result["document"]

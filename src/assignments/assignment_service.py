@@ -22,6 +22,20 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.security.security import validate_upload, sanitize_filename
 
 
+def ensure_assignment_concept_tables(db_path: str) -> None:
+    """Ensure additive schema for explicit task-to-learning-concept mapping."""
+    from src.assessment.concept_map_service import ensure_concept_map_tables
+    ensure_concept_map_tables(db_path)
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS assignment_concept_links (
+                assignment_id TEXT PRIMARY KEY,
+                concept_id TEXT NOT NULL
+            )"""
+        )
+        conn.commit()
+
+
 class AssignmentService:
     """Service for managing assignments, submissions, and assessments."""
 
@@ -29,6 +43,7 @@ class AssignmentService:
         self.db_path = db_path
         self.data_dir = Path(data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        ensure_assignment_concept_tables(db_path)
 
     # ------------------------------------------------------------------
     # Connection helper
@@ -37,6 +52,64 @@ class AssignmentService:
         conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def list_course_concepts(self, course_id: str) -> List[Dict[str, Any]]:
+        """List concepts available to link to an assignment."""
+        from src.assessment.concept_map_service import list_concepts
+        return list_concepts(self.db_path, course_id)
+
+    def get_assignment_concept(self, assignment_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                """SELECT l.concept_id, c.course_id, c.concept_name,
+                          COALESCE(cc.learning_criterion, '') AS learning_criterion
+                   FROM assignment_concept_links l
+                   JOIN assignments a ON a.assignment_id = l.assignment_id
+                   JOIN course_concepts c
+                     ON c.concept_id = l.concept_id AND c.course_id = a.course_id
+                   LEFT JOIN course_concept_criteria cc
+                     ON cc.concept_id = c.concept_id AND cc.course_id = c.course_id
+                   WHERE l.assignment_id = ?""",
+                (assignment_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def set_assignment_concept(
+        self, assignment_id: str, concept_id: Optional[str]
+    ) -> None:
+        """Persist or clear the course concept explicitly assessed by a task."""
+        conn = self._conn()
+        try:
+            assignment = conn.execute(
+                "SELECT course_id FROM assignments WHERE assignment_id = ?",
+                (assignment_id,),
+            ).fetchone()
+            if not assignment:
+                raise ValueError("Assignment not found.")
+            if not concept_id:
+                conn.execute(
+                    "DELETE FROM assignment_concept_links WHERE assignment_id = ?",
+                    (assignment_id,),
+                )
+            else:
+                concept = conn.execute(
+                    "SELECT 1 FROM course_concepts WHERE concept_id = ? AND course_id = ?",
+                    (concept_id, assignment["course_id"]),
+                ).fetchone()
+                if not concept:
+                    raise ValueError("The concept must belong to the assignment's course.")
+                conn.execute(
+                    """INSERT INTO assignment_concept_links (assignment_id, concept_id)
+                       VALUES (?, ?) ON CONFLICT(assignment_id) DO UPDATE SET
+                       concept_id = excluded.concept_id""",
+                    (assignment_id, concept_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------
     # Assignment CRUD
@@ -168,6 +241,10 @@ class AssignmentService:
                 )
             conn.execute(
                 "DELETE FROM assessment_rubrics WHERE assignment_id = ?",
+                (assignment_id,),
+            )
+            conn.execute(
+                "DELETE FROM assignment_concept_links WHERE assignment_id = ?",
                 (assignment_id,),
             )
             conn.execute(

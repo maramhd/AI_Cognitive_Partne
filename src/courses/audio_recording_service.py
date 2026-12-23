@@ -29,6 +29,10 @@ def _conn(db_path: str):
 def ensure_audio_tables(db_path: str) -> None:
     """Create the audio_recordings table if it does not exist.
     Safe: only CREATE TABLE IF NOT EXISTS. No data modification.
+
+    Also adds new columns (``concept_id``, ``concept_name``, ``activity_kind``,
+    ``feedback``, ``transcript_status``) when missing via guarded ALTERs so
+    existing rows are never touched.
     """
     import sqlite3
     conn = _conn(db_path)
@@ -50,6 +54,20 @@ def ensure_audio_tables(db_path: str) -> None:
                 FOREIGN KEY (course_id) REFERENCES courses(course_id)
             )
         """)
+        # Additive columns for the structured learning-activity flow.
+        existing = {
+            row[1] for row in conn.execute("PRAGMA table_info(audio_recordings)")
+        }
+        for column_ddl in (
+            "ALTER TABLE audio_recordings ADD COLUMN concept_id TEXT",
+            "ALTER TABLE audio_recordings ADD COLUMN concept_name TEXT",
+            "ALTER TABLE audio_recordings ADD COLUMN activity_kind TEXT",
+            "ALTER TABLE audio_recordings ADD COLUMN feedback TEXT",
+            "ALTER TABLE audio_recordings ADD COLUMN transcript_status TEXT",
+        ):
+            column_name = column_ddl.split("ADD COLUMN")[1].split()[0]
+            if column_name not in existing:
+                conn.execute(column_ddl)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_audio_course "
             "ON audio_recordings(course_id, created_at DESC)"
@@ -262,6 +280,102 @@ def delete_audio_recording(
         cursor = conn.execute(
             "DELETE FROM audio_recordings WHERE recording_id = ?",
             (recording_id,),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+def update_audio_transcript(
+    db_path: str,
+    recording_id: str,
+    transcript: Optional[str],
+    transcript_status: str = "transcribed",
+) -> bool:
+    """Store (or correct) the transcript of a recording.
+
+    ``transcript_status`` is one of: ``pending``, ``transcribing``,
+    ``transcribed``, ``failed``, ``corrected``. Ownership is verified by
+    the caller through :func:`get_audio_recording`; this helper only writes
+    when the row exists.
+    """
+    conn = _conn(db_path)
+    try:
+        cursor = conn.execute(
+            """UPDATE audio_recordings
+               SET transcript = ?, transcript_status = ?,
+                   status = CASE WHEN ? = 'transcribed' THEN 'completed'
+                                 WHEN ? = 'failed' THEN 'failed'
+                                 ELSE status END
+               WHERE recording_id = ?""",
+            (transcript, transcript_status,
+             transcript_status, transcript_status, recording_id),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+def update_audio_learning_metadata(
+    db_path: str,
+    recording_id: str,
+    student_id: str,
+    course_id: str,
+    activity_kind: Optional[str] = None,
+    concept_id: Optional[str] = None,
+    concept_name: Optional[str] = None,
+    feedback: Optional[str] = None,
+) -> bool:
+    """Attach structured learning-activity metadata to a recording.
+
+    Only the owner (student) in the given course can update their own row.
+    ``activity_kind`` is one of: ``explain_concept``, ``oral_answer``,
+    ``application``, ``reflection``.
+    """
+    allowed_kinds = {"explain_concept", "oral_answer", "application", "reflection"}
+    if activity_kind is not None and activity_kind not in allowed_kinds:
+        raise ValueError(f"Unsupported activity kind: {activity_kind}")
+    recording = get_audio_recording(db_path, recording_id)
+    if not recording:
+        return False
+    if recording["course_id"] != course_id or recording["student_id"] != student_id:
+        return False
+    conn = _conn(db_path)
+    try:
+        conn.execute(
+            """UPDATE audio_recordings
+               SET activity_kind = COALESCE(?, activity_kind),
+                   concept_id = COALESCE(?, concept_id),
+                   concept_name = COALESCE(?, concept_name),
+                   feedback = COALESCE(?, feedback)
+               WHERE recording_id = ?""",
+            (activity_kind, concept_id, concept_name, feedback, recording_id),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def set_audio_status(
+    db_path: str,
+    recording_id: str,
+    status: str,
+) -> bool:
+    """Update the processing status of a recording.
+
+    Known states: ``uploaded``, ``transcribing``, ``completed``, ``failed``.
+    """
+    allowed = {"uploaded", "transcribing", "completed", "failed"}
+    if status not in allowed:
+        raise ValueError(f"Unsupported audio status: {status}")
+    conn = _conn(db_path)
+    try:
+        cursor = conn.execute(
+            "UPDATE audio_recordings SET status = ? WHERE recording_id = ?",
+            (status, recording_id),
         )
         conn.commit()
         return cursor.rowcount == 1

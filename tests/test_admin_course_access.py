@@ -10,6 +10,7 @@ from src.security.user_manager import (
     has_course_access,
 )
 from src.vector_database.faiss_vector_db import FAISSVectorStore
+from ui.pages.student_dashboard import _student_courses
 
 
 def _database(tmp_path):
@@ -79,6 +80,42 @@ def test_admin_course_enrollment_is_persistent_and_unique(tmp_path):
         "enrollment.removed",
         "enrollment.added",
         "course.updated",
+    ]
+    store._db.close()
+
+
+def test_restored_enrolled_course_appears_in_student_course_lists(tmp_path):
+    db_path = _database(tmp_path)
+    admin_id = bootstrap_administrator(
+        db_path, "admin", "SecurePass123!", "Administrator"
+    )
+    student_id = create_user(
+        db_path, "student", "SecurePass123!", "student", "Student"
+    )
+    store = FAISSVectorStore(
+        index_path=str(tmp_path / "faiss.bin"),
+        meta_db_path=db_path,
+        embedding_dim=8,
+    )
+    service = AdminService(db_path)
+    course_id = service.create_course(admin_id, "Business Analysis Tools", "Test")
+    service.enroll_student(admin_id, student_id, course_id)
+    service.update_course(
+        admin_id, course_id, "Business Analysis Tools", "Test", None, "archived"
+    )
+
+    assert store.list_courses_for_student(student_id) == []
+    assert _student_courses(db_path, student_id) == []
+
+    service.update_course(
+        admin_id, course_id, "Business Analysis Tools", "Test", None, "active"
+    )
+
+    assert [course["course_id"] for course in store.list_courses_for_student(student_id)] == [
+        course_id
+    ]
+    assert [course["course_id"] for course in _student_courses(db_path, student_id)] == [
+        course_id
     ]
     store._db.close()
 
@@ -239,6 +276,7 @@ def test_material_deletion_removes_stored_file_and_rejects_wrong_course(tmp_path
     class Store:
         def __init__(self):
             self.deleted = []
+            self.meta_db_path = tmp_path / "metadata.db"
 
         def list_documents(self):
             return [
@@ -251,6 +289,9 @@ def test_material_deletion_removes_stored_file_and_rejects_wrong_course(tmp_path
                     },
                 }
             ]
+
+        def list_images(self, course_id):
+            return []
 
         def delete_document(self, doc_id):
             self.deleted.append(doc_id)

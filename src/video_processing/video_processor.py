@@ -20,7 +20,11 @@ from src.document_processing.doc_processor import DocumentChunk
 
 logger = logging.getLogger(__name__)
 
-TRANSCRIPTION_CHUNK_SECONDS = 300
+# Shorter windows keep Whisper's mel-spectrogram allocations small on low-RAM
+# machines. A failed window is skipped instead of discarding the whole lecture.
+TRANSCRIPTION_CHUNK_SECONDS = int(
+    os.getenv("TRANSCRIPTION_CHUNK_SECONDS", "150")
+)
 
 
 def _friendly_transcription_error(exc: Exception) -> str:
@@ -235,6 +239,7 @@ class VideoProcessor:
                 "duration_unavailable",
             ))
         else:
+            transcription_errors: List[str] = []
             try:
                 model = self._get_whisper_model()
                 if model is None:
@@ -253,31 +258,59 @@ class VideoProcessor:
                         if segment_duration <= 0:
                             continue
                         audio_path = os.path.join(temp_dir, f"audio_{start:010d}.wav")
-                        if not self._extract_audio_segment(
-                            str(file_path), audio_path, start, segment_duration
-                        ):
-                            raise RuntimeError(
-                                f"Could not extract audio near {self._format_timestamp(start)}."
+                        try:
+                            if not self._extract_audio_segment(
+                                str(file_path), audio_path, start, segment_duration
+                            ):
+                                raise RuntimeError(
+                                    f"Could not extract audio near "
+                                    f"{self._format_timestamp(start)}."
+                                )
+                            segments, _ = model.transcribe(
+                                audio_path,
+                                beam_size=1,
+                                vad_filter=True,
+                                condition_on_previous_text=False,
                             )
-                        segments, _ = model.transcribe(
-                            audio_path,
-                            beam_size=1,
-                            vad_filter=True,
-                            condition_on_previous_text=False,
-                        )
-                        for segment in segments:
-                            text = (getattr(segment, "text", "") or "").strip()
-                            if not text:
-                                continue
-                            segment_list.append({
-                                "start": float(segment.start) + start,
-                                "end": float(segment.end) + start,
-                                "text": text,
-                            })
+                            for segment in segments:
+                                text = (getattr(segment, "text", "") or "").strip()
+                                if not text:
+                                    continue
+                                segment_list.append({
+                                    "start": float(segment.start) + start,
+                                    "end": float(segment.end) + start,
+                                    "text": text,
+                                })
+                        except Exception as exc:
+                            # One memory-hungry window must not discard the
+                            # transcript of every window that succeeded.
+                            logger.warning(
+                                "Transcription skipped for window at %s: %s",
+                                self._format_timestamp(start), exc,
+                            )
+                            transcription_errors.append(
+                                f"{self._format_timestamp(start)}: "
+                                f"{_friendly_transcription_error(exc)}"
+                            )
 
-                logger.info("Transcribed %s segments", len(segment_list))
-                chunks.extend(self._build_transcript_chunks(file_path.name, segment_list))
-                if not chunks:
+                logger.info(
+                    "Transcribed %s segment(s) from %s window(s), %s failed",
+                    len(segment_list),
+                    len(range(0, int(duration + 1), TRANSCRIPTION_CHUNK_SECONDS)),
+                    len(transcription_errors),
+                )
+                transcript_chunks = self._build_transcript_chunks(
+                    file_path.name, segment_list
+                )
+                chunks.extend(transcript_chunks)
+                if transcription_errors:
+                    chunks.append(self._transcription_status_chunk(
+                        file_path.name, duration,
+                        "Some audio windows could not be transcribed: "
+                        + "; ".join(transcription_errors[:5]),
+                        "metadata_only",
+                    ))
+                elif not transcript_chunks:
                     chunks.append(self._transcription_status_chunk(
                         file_path.name, duration,
                         "No speech was detected in this video.",
@@ -290,30 +323,57 @@ class VideoProcessor:
                     file_path.name, duration, friendly, "metadata_only", exc
                 ))
 
-        # Extract frames (optional, store metadata)
+        # Frames are always analyzed with OCR: PowerPoint text is the main
+        # evidence in lecture videos. Only the heavy vision-LLM description is
+        # optional (ACP_SKIP_VIDEO_VISION=1) on low-RAM machines.
+        # Extract frames and preserve searchable OCR/vision evidence at each time.
         try:
-            frames_dir = os.path.join(tempfile.gettempdir(), f"{file_path.stem}_frames")
-            os.makedirs(frames_dir, exist_ok=True)
-            frames = self._extract_frames(str(file_path), frames_dir, duration)
-            if frames:
-                frame_info = "\n".join(
-                    f"Frame at {self._format_timestamp(ts)}: {path}" for ts, path in frames
-                )
-                chunk = DocumentChunk(
-                    content=f"[Video: {file_path.name}] Extracted frames:\n{frame_info}",
-                    source_file=file_path.name,
-                    source_type="video",
-                    page_number=None,
-                    chunk_index=len(chunks),
-                    metadata={
-                        "frame_timestamps": [ts for ts, _ in frames],
-                        "frame_paths": [p for _, p in frames],
-                        "source_type_detail": "video_frame",
-                        "evidence_origin": "extracted_frame",
-                        "media_type": "video",
-                    },
-                )
-                chunks.append(chunk)
+            with tempfile.TemporaryDirectory(prefix="acp_video_frames_") as frames_dir:
+                frames = self._extract_frames(str(file_path), frames_dir, duration)
+                from src.image_processing.ocr_processor import OCRProcessor
+
+                image_processor = OCRProcessor()
+                for timestamp, frame_path in frames:
+                    try:
+                        image_chunk = image_processor.process_image(frame_path)[0]
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not analyze video frame at %.1fs: %s", timestamp, exc
+                        )
+                        continue
+                    image_metadata = image_chunk.metadata or {}
+                    ocr_text = str(image_metadata.get("ocr_text") or "").strip()
+                    visual_description = str(
+                        image_metadata.get("visual_description") or ""
+                    ).strip()
+                    extracted_text = "\n".join(
+                        item for item in (ocr_text, visual_description) if item
+                    )
+                    if not extracted_text:
+                        continue
+                    timestamp_display = self._format_timestamp(timestamp)
+                    chunks.append(DocumentChunk(
+                        content=(
+                            f"[Video: {file_path.name}] [Time {timestamp_display}]\n"
+                            f"{extracted_text}"
+                        ),
+                        source_file=file_path.name,
+                        source_type="video",
+                        page_number=None,
+                        chunk_index=len(chunks),
+                        metadata={
+                            "video_timestamp_start": timestamp,
+                            "video_timestamp_end": timestamp,
+                            "timestamp_display": timestamp_display,
+                            "transcript_text": extracted_text,
+                            "ocr_text": ocr_text or None,
+                            "visual_description": visual_description or None,
+                            "visual_analysis_available": bool(visual_description),
+                            "source_type_detail": "video_frame_analysis",
+                            "evidence_origin": "video_frame_analysis",
+                            "media_type": "video",
+                        },
+                    ))
         except Exception as e:
             logger.warning(f"Frame extraction failed: {e}")
 

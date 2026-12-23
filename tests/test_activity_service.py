@@ -19,6 +19,7 @@ from src.analytics.activity_service import (
     ALLOWED_ACTIVITY_TYPES,
     ensure_activity_tables,
     get_activity_summary,
+    get_latest_video_watch_seconds,
     list_course_activity,
     record_activity,
 )
@@ -132,6 +133,32 @@ def test_recent_events_are_limited_to_twenty(db):
     summary = get_activity_summary(db, STUDENT_A, COURSE_A)
     assert summary["total_events"] == 25
     assert len(summary["recent_events"]) == 20
+
+
+def test_latest_video_watch_seconds_restores_saved_position(db):
+    assert get_latest_video_watch_seconds(db, STUDENT_A, COURSE_A, "doc-video") == 0
+
+    record_activity(
+        db, STUDENT_A, COURSE_A, "video_watch_seconds",
+        {"doc_id": "doc-video", "filename": "lecture.mp4", "watch_seconds": 300},
+    )
+    record_activity(
+        db, STUDENT_A, COURSE_A, "video_watch_seconds",
+        {"doc_id": "doc-other", "filename": "other.mp4", "watch_seconds": 999},
+    )
+    # A newer event for the same video wins.
+    record_activity(
+        db, STUDENT_A, COURSE_A, "video_watch_seconds",
+        {"doc_id": "doc-video", "filename": "lecture.mp4", "watch_seconds": 720},
+    )
+    # Other student/course must never leak into the restored position.
+    record_activity(
+        db, STUDENT_B, COURSE_A, "video_watch_seconds",
+        {"doc_id": "doc-video", "watch_seconds": 6000},
+    )
+
+    assert get_latest_video_watch_seconds(db, STUDENT_A, COURSE_A, "doc-video") == 720
+    assert get_latest_video_watch_seconds(db, STUDENT_A, COURSE_A, "doc-missing") == 0
 
 
 def test_list_course_activity_is_scoped_and_limited(db):

@@ -7,11 +7,14 @@ Uses isolated temporary SQLite databases — never touches production data.
 import os
 import sys
 import tempfile
+import sqlite3
+import pytest
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
 
 from src.courses.course_service import CourseService, VALID_COURSE_STATUSES
+from src.core.exceptions import AuthorizationError
 from src.security.admin_service import AdminService
 from src.users.authentication_service import AuthenticationService
 
@@ -128,6 +131,66 @@ def test_create_course_as_admin():
         _cleanup(tmp_db)
 
 
+def test_owned_teacher_can_enroll_and_remove_student():
+    db_path, _admin_id, teacher_id, student_id = _make_db()
+    try:
+        service = CourseService(db_path)
+        assert service.enroll_student(teacher_id, student_id, "course-101") is True
+        assert service.enroll_student(teacher_id, student_id, "course-101") is False
+        assert service.remove_student(teacher_id, student_id, "course-101") is True
+        assert service.remove_student(teacher_id, student_id, "course-101") is False
+    finally:
+        _cleanup(db_path)
+
+
+def test_teacher_can_create_and_update_only_owned_courses():
+    tmp_db, admin_id, teacher_id, _ = _make_db()
+    try:
+        svc = CourseService(db_path=tmp_db)
+        course_id = svc.create_course(
+            actor_user_id=teacher_id,
+            title="Teacher Course",
+            description="Initial",
+            owner_user_id=teacher_id,
+        )
+        assert svc.get_course(course_id)["status"] == "draft"
+
+        svc.update_course(
+            actor_user_id=teacher_id,
+            course_id=course_id,
+            title="Updated Teacher Course",
+            description="Updated",
+            owner_user_id=teacher_id,
+            status="published",
+        )
+        updated = svc.get_course(course_id)
+        assert updated["title"] == "Updated Teacher Course"
+        assert updated["description"] == "Updated"
+        assert updated["status"] == "published"
+
+        unowned_course = svc.create_course(
+            actor_user_id=admin_id,
+            title="Unowned Course",
+        )
+        with pytest.raises(AuthorizationError):
+            svc.update_course(
+                actor_user_id=teacher_id,
+                course_id=unowned_course,
+                title="Unauthorized edit",
+                description="",
+                owner_user_id=None,
+                status="draft",
+            )
+        with pytest.raises(AuthorizationError):
+            svc.create_course(
+                actor_user_id=teacher_id,
+                title="Course for another teacher",
+                owner_user_id=admin_id,
+            )
+    finally:
+        _cleanup(tmp_db)
+
+
 def test_create_course_empty_title():
     """Creating a course with empty title raises ValidationError."""
     tmp_db, admin_id, _, _ = _make_db()
@@ -237,6 +300,44 @@ def test_deactivate_and_reactivate_course():
         svc.reactivate_course(actor_user_id=admin_id, course_id="course-101")
         assert svc.get_course("course-101")["status"] == "active"
         print("PASS: test_deactivate_and_reactivate_course")
+    finally:
+        _cleanup(tmp_db)
+
+
+def test_delete_archived_course_requires_archive_and_blocks_evidence():
+    tmp_db, admin_id, _, student_id = _make_db()
+    try:
+        svc = CourseService(db_path=tmp_db)
+        try:
+            svc.delete_course(actor_user_id=admin_id, course_id="course-101")
+            assert False, "Active course must not be deleted"
+        except Exception as error:
+            assert getattr(error, "code", "") == "course_delete_requires_archive"
+
+        svc.deactivate_course(actor_user_id=admin_id, course_id="course-101")
+        conn = sqlite3.connect(tmp_db)
+        try:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS course_materials (
+                   doc_id TEXT PRIMARY KEY,
+                   course_id TEXT NOT NULL
+                )"""
+            )
+            conn.execute(
+                "INSERT INTO course_materials (doc_id, course_id) VALUES (?, ?)",
+                ("doc-test", "course-101"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        try:
+            svc.delete_course(actor_user_id=admin_id, course_id="course-101")
+            assert False, "Course with materials must not be deleted"
+        except Exception as error:
+            assert getattr(error, "code", "") == "course_delete_blocked"
+
+        assert svc.get_course("course-101")["status"] == "archived"
     finally:
         _cleanup(tmp_db)
 

@@ -297,6 +297,34 @@ def test_default_generator_is_deterministic_and_offline():
     assert result.ai_summary == service.saved[0]["ai_summary"]
 
 
+def test_submission_pdf_is_extracted_through_unified_processor(monkeypatch):
+    from src.document_processing import unified_processor
+    from src.document_processing.doc_processor import DocumentChunk
+
+    service = FakeAssignmentService(file_content=b"%PDF-1.4 real student file")
+    service.files["submission-1"] = ("essay.pdf", b"%PDF-1.4 real student file")
+
+    def fake_process(self, file_path):
+        assert str(file_path).lower().endswith(".pdf")
+        return [
+            DocumentChunk(
+                content="The student argues that segmentation improves targeting.",
+                source_file="essay.pdf",
+                source_type="pdf",
+            )
+        ]
+
+    monkeypatch.setattr(
+        unified_processor.UnifiedDocumentProcessor,
+        "process_document",
+        fake_process,
+    )
+    rag = FakeRAG()
+    _run(rag, service)
+
+    assert "segmentation improves targeting" in rag.calls[0]["query"]
+
+
 def test_metadata_is_used_when_no_submission_file_exists():
     """Missing file bytes fall back to a short, English metadata description."""
     service = FakeAssignmentService(file_content=None)

@@ -25,6 +25,7 @@ ADMIN_NAV: List[Dict[str, str]] = [
 TEACHER_NAV: List[Dict[str, str]] = [
     {"label": "Dashboard", "page": "teacher_dashboard"},
     {"label": "Course Management", "page": "course_management"},
+    {"label": "AI Lesson Generator", "page": "lesson_generator"},
     {"label": "Manage Assignments", "page": "assignments_evaluations"},
     {"label": "Manage Students", "page": "students_analytics"},
     {"label": "Diagnostic Report", "page": "student_diagnostic_report"},
@@ -32,10 +33,14 @@ TEACHER_NAV: List[Dict[str, str]] = [
 
 STUDENT_NAV: List[Dict[str, str]] = [
     {"label": "My Learning", "page": "my_learning"},
+    {"label": "Learning Dashboard", "page": "student_learning_dashboard"},
     {"label": "My Courses", "page": "student_dashboard"},
     {"label": "My Assignments", "page": "student_submissions"},
     {"label": "AI Cognitive Partner", "page": "ai_workspace"},
+    {"label": "Profile Settings", "page": "profile_settings"},
 ]
+for _nav in (ADMIN_NAV, TEACHER_NAV):
+    _nav.append({"label": "Profile Settings", "page": "profile_settings"})
 
 ROLE_LABELS: Dict[str, str] = {
     "administrator": "System Administrator",
@@ -86,13 +91,16 @@ def page_title_for(page: str) -> str:
         "admin_system": "System Status",
         "teacher_dashboard": "Teacher Dashboard",
         "course_management": "Course Management",
+        "lesson_generator": "AI Lesson Generator",
         "assignments_evaluations": "Assignments & Evaluations",
         "students_analytics": "Students & Analytics",
         "student_diagnostic_report": "Student Diagnostic Report",
         "my_learning": "My Learning",
+        "student_learning_dashboard": "Learning Dashboard",
         "student_submissions": "My Assignments",
         "student_dashboard": "My Courses",
         "ai_workspace": "AI Cognitive Partner Workspace",
+        "profile_settings": "Profile Settings",
     }
     return titles.get(page, page.replace("_", " ").title())
 
@@ -119,7 +127,7 @@ def init_ui_state() -> None:
     if KEY_AUTH_USER not in st.session_state:
         st.session_state[KEY_AUTH_USER] = None
     if KEY_DEMO_MODE not in st.session_state:
-        st.session_state[KEY_DEMO_MODE] = True
+        st.session_state[KEY_DEMO_MODE] = False
 
 
 def is_authenticated() -> bool:
@@ -153,15 +161,13 @@ def current_auth_user() -> dict:
 
 
 def is_demo_mode() -> bool:
-    """Return True if the application is running in demo mode."""
-    return bool(st.session_state.get(KEY_DEMO_MODE, False))
+    """Legacy compatibility: normal application sessions use one data store."""
+    return False
 
 
 def set_demo_mode(value: bool) -> None:
-    """Set the selected environment before login; lock it during a session."""
-    if is_authenticated():
-        return
-    st.session_state[KEY_DEMO_MODE] = bool(value)
+    """Legacy compatibility no-op; environment selection is retired."""
+    st.session_state[KEY_DEMO_MODE] = False
 
 
 def clear_user() -> None:
@@ -172,6 +178,7 @@ def clear_user() -> None:
         "auth_user", "selected_course", "selected_sources", "chat_history",
         "welcome_name", "welcome_role", "welcome_password", "welcome_register",
         "pipeline", "pipeline_initialized", "pipeline_error",
+        KEY_DEMO_MODE,
     ]:
         ss.pop(k, None)
     ss[KEY_PAGE] = WELCOME_PAGE

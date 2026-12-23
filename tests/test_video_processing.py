@@ -61,6 +61,51 @@ def test_video_transcription_uses_bounded_segments_and_absolute_timestamps(
     )
 
 
+def test_video_frame_ocr_is_searchable_with_its_timestamp(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src.image_processing.ocr_processor import OCRProcessor
+
+    video_path = tmp_path / "lesson.mp4"
+    frame_path = tmp_path / "frame.jpg"
+    video_path.write_bytes(b"video")
+    frame_path.write_bytes(b"frame")
+    processor = VideoProcessor()
+
+    class SilentModel:
+        def transcribe(self, _audio_path, **_kwargs):
+            return ([], SimpleNamespace(language="en"))
+
+    monkeypatch.setattr(processor, "_get_video_duration", lambda _: 10.0)
+    monkeypatch.setattr(processor, "_get_whisper_model", lambda: SilentModel())
+    monkeypatch.setattr(
+        processor,
+        "_extract_audio_segment",
+        lambda _video, output, _start, _duration: Path(output).write_bytes(b"audio") > 0,
+    )
+    monkeypatch.setattr(
+        processor, "_extract_frames", lambda *_args: [(6.0, str(frame_path))]
+    )
+    monkeypatch.setattr(
+        OCRProcessor,
+        "process_image",
+        lambda _self, _path: [SimpleNamespace(metadata={
+            "ocr_text": "Question: why?",
+            "visual_description": None,
+        })],
+    )
+
+    chunks = processor.process_video(str(video_path))
+    frame_chunk = next(
+        chunk for chunk in chunks
+        if chunk.metadata.get("source_type_detail") == "video_frame_analysis"
+    )
+
+    assert "Question: why?" in frame_chunk.content
+    assert frame_chunk.metadata["timestamp_display"] == "00:00:06"
+    assert frame_chunk.metadata["video_timestamp_start"] == 6.0
+    assert frame_chunk.metadata["ocr_text"] == "Question: why?"
+
+
 def test_transcript_citation_contains_timestamp_and_extracted_text():
     chunk = {
         "id": "video-chunk",
@@ -92,7 +137,9 @@ def test_transcript_citation_contains_timestamp_and_extracted_text():
     from ui.pages.ai_workspace import _citations_from_sources
 
     citation = _citations_from_sources(sources)[0]
-    assert citation.count("| Time ") == 1
+    assert citation.startswith("[1] ")
+    # Citation format uses "Time:" with colon
+    assert "| Time:" in citation
     assert "A spoken sentence." in citation
 
 

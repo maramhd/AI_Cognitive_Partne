@@ -49,6 +49,45 @@ legacy-default course.
 **Does NOT create:** `users`, `course_enrollments`, `assignments`,
 `student_submissions`, `conversations`, `conversation_messages`.
 
+### 2.4 Teacher diagnostics and prompt history
+
+These additive tables are created by the feature services with
+`CREATE TABLE IF NOT EXISTS`:
+
+| Table | Description |
+|-------|-------------|
+| `course_concepts` | Teacher-defined concepts and evidence-matching keywords |
+| `course_concept_criteria` | Optional teacher-defined learning criterion/definition |
+| `course_units` / `course_lessons` | Ordered units and lessons within a course |
+| `course_material_links` | Material placement, concept association, and teacher display name |
+| `student_diagnostic_reports` | Immutable generated report snapshots, including prompt-version ID |
+| `student_concept_reviews` | Append-only teacher decisions for each report concept |
+| `student_report_review_history` | Append-only overall report decisions |
+| `course_ai_prompts` | Saved prompt revisions scoped to a course, unit, lesson, or educational task |
+
+### 2.5 Material catalog and version history
+
+`src/courses/material_version_service.py` owns `material_versions` at
+runtime: it creates the table with `CREATE TABLE IF NOT EXISTS` (matching
+the demo schema) and upgrades older databases additively with guarded
+`ALTER TABLE` additions of `lineage_id` and `course_id`. Rows are appended
+on every material import and replacement; nothing ever deletes them.
+
+`src/courses/material_catalog.py` stores the УМК classification inside
+`documents.metadata` (mirrored into `course_materials.topic` /
+`course_materials.description` / `course_materials.metadata` when those
+columns exist) under these keys:
+
+| Metadata key | Values |
+|--------------|--------|
+| `material_category` | One of `text_material`, `methodological_guide`, `recommendations`, `worked_example`, `learning_resource` |
+| `material_session_type` | `lecture`, `practical`, `general` |
+| `topic` | Free-text topic (max 200 chars) |
+| `description` | Free-text description (max 2000 chars) |
+
+No migration is applied automatically; the guarded statements run only when
+the owning service is used, and never rewrite existing rows.
+
 ### 2.2 `src/memory/sqlite_memory.py` — `_create_tables()`
 
 Creates the memory/conversation schema. This is the source of truth for:
@@ -109,10 +148,11 @@ entities and provides the most complete schema:
 | `conversation_messages` | **No** | Yes | demo_db_manager.py |
 | `admin_activity_log` | No (created on demand by AdminService) | No | admin_service.py |
 
-**Key finding:** The production database is missing `assignments`,
-`student_submissions`, `conversations`, and `conversation_messages` tables
-that are referenced by `src/assignments/assignment_service.py` and
-`ui/pages/ai_workspace.py`. These tables only exist in the demo database.
+The application ensures the assignment, submission, conversation, and
+diagnostic feature tables when the backend pipeline initializes. The existing
+production database in this workspace contains the core assignment and
+conversation tables; fresh or older databases should still be verified through
+the database inventory and focused tests before use.
 
 ---
 
@@ -192,3 +232,12 @@ python tests/test_migration.py
 python -c "from src.core.migration import MigrationManager; print('OK')"
 python -c "from src.courses.course_service import CourseService; print('OK')"
 ```
+
+## 7. Production data location and backup
+
+Normal sign-in uses `data/local_memory.db`; set `ACP_DATA_DIR` to move the
+production store. Course source files and the FAISS index live under the same
+data directory. Stop the application and back up the complete data directory,
+not the SQLite file alone, so the vector index and source files stay consistent.
+Restore only after preserving the current directory and while the application
+is stopped.

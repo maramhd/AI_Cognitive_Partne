@@ -35,7 +35,15 @@ class DocumentChunk:
         content_hash = hashlib.md5(self.content.encode()).hexdigest()[:8]
         # Include source_file for global uniqueness across documents
         source_safe = self.source_file.replace(" ", "_").replace(".", "_")[:20]
-        return f"{self.source_type}_{source_safe}_{self.chunk_index}_{content_hash}"
+        # page_number disambiguates identical text repeated across pages
+        # (headers, footers, boilerplate). chunk_index restarts at 0 on
+        # every page, so without the page the same content on two pages
+        # would collide and the whole insert batch would be rejected.
+        page_part = f"p{self.page_number}" if self.page_number is not None else "na"
+        return (
+            f"{self.source_type}_{source_safe}_{page_part}_"
+            f"{self.chunk_index}_{content_hash}"
+        )
     
     def get_citation_info(self) -> Dict[str, Any]:
         citation = {
@@ -89,7 +97,47 @@ class DocumentProcessor:
             for page_num in range(total_pages):
                 page = doc.load_page(page_num)
                 text = page.get_text()
+                ocr_engine = ""
                 
+                if not text.strip():
+                    # Scanned PDFs have no text layer. Render a page image and
+                    # try both configured local OCR engines.
+                    try:
+                        pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+                        from PIL import Image
+                        import io
+                        image = Image.open(io.BytesIO(pix.tobytes("png")))
+                        try:
+                            import pytesseract
+                            text = pytesseract.image_to_string(image).strip()
+                            if text:
+                                ocr_engine = "tesseract"
+                        except Exception as exc:
+                            logger.info(
+                                "Tesseract unavailable for PDF page %s: %s",
+                                page_num + 1,
+                                exc,
+                            )
+                            text = ""
+                        if not text:
+                            try:
+                                from src.image_processing.ocr_processor import OCRProcessor
+                                text = OCRProcessor()._ocr_with_rapidocr(image)
+                                if text:
+                                    ocr_engine = "rapidocr"
+                            except Exception as exc:
+                                logger.warning(
+                                    "RapidOCR failed for PDF page %s: %s",
+                                    page_num + 1,
+                                    exc,
+                                )
+                    except Exception as exc:
+                        logger.warning(
+                            "OCR fallback failed for PDF page %s: %s",
+                            page_num + 1,
+                            exc,
+                        )
+                        text = ""
                 if not text.strip():
                     continue
                 
@@ -99,8 +147,10 @@ class DocumentProcessor:
                     'page_width': page.rect.width,
                     'page_height': page.rect.height,
                     'processed_at': datetime.now().isoformat(),
-                    'evidence_origin': 'document_text',
+                    'evidence_origin': 'ocr_text' if ocr_engine else 'document_text',
                 }
+                if ocr_engine:
+                    page_metadata["ocr_engine"] = ocr_engine
                 
                 page_chunks = self._create_chunks_from_text(
                     text, 
@@ -190,9 +240,17 @@ class DocumentProcessor:
                 chunks.append(chunk)
                 chunk_index += 1
             
-            start = max(start + self.chunk_size - self.chunk_overlap, end)
-            if start >= len(text):
+            # This window already reached the end of the text: everything
+            # up to len(text) is inside the chunk above, so stop.
+            if end >= len(text):
                 break
+            # Advance with the configured overlap without ever skipping
+            # characters: a boundary-truncated window (end well before
+            # start + chunk_size) used to jump to start + chunk_size -
+            # chunk_overlap and silently drop the text in between.
+            # Here end is always > start + 500 (boundary rule) or equal to
+            # start + chunk_size, so forward progress is guaranteed.
+            start = max(end - self.chunk_overlap, start + 1)
         
         return chunks
     

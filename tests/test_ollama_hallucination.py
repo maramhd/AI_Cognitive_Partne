@@ -4,26 +4,58 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_PROJECT_ROOT))
-os.environ.setdefault(
-    "E5_MODEL_DIR",
-    str(_PROJECT_ROOT / "models" / "embeddings" / "multilingual-e5-small"),
+
+_RUN_LOCAL_MODEL_TESTS = os.getenv("ACP_RUN_LOCAL_MODEL_TESTS") == "1"
+pytestmark = pytest.mark.skipif(
+    not _RUN_LOCAL_MODEL_TESTS,
+    reason="Local E5/Ollama integration tests require explicit opt-in.",
 )
-os.environ.setdefault("LOCAL_LLM_MODEL", "qwen3:1.7b")
-os.environ.setdefault("OLLAMA_MODELS", str(_PROJECT_ROOT / "models" / "ollama"))
 
 from src.embeddings.embedding_generator import EmbeddingGenerator
-from src.vector_database.faiss_vector_db import FAISSVectorStore
 from src.llm.local_llm import LocalLLM
 from src.generation.rag import RAGGenerator
+from src.vector_database.faiss_vector_db import FAISSVectorStore
 
 
 def _rag():
+    test_data_dir = os.getenv("ACP_RAG_TEST_DATA_DIR")
+    if not test_data_dir:
+        raise RuntimeError(
+            "Set ACP_RAG_TEST_DATA_DIR to an isolated test database/index directory."
+        )
+    data_dir = Path(test_data_dir).resolve()
+    db_path = data_dir / "local_memory.db"
+    index_path = data_dir / "faiss_index.bin"
+    if not db_path.is_file() or not index_path.is_file():
+        raise FileNotFoundError(
+            "The isolated RAG integration database and FAISS index must already exist."
+        )
+    try:
+        data_dir.relative_to(_PROJECT_ROOT)
+    except ValueError as error:
+        raise ValueError(
+            "Local model test data must be stored under the project directory."
+        ) from error
+    production_data = (_PROJECT_ROOT / "data").resolve()
+    if db_path == production_data / "local_memory.db" or index_path == (
+        production_data / "faiss_index.bin"
+    ):
+        raise ValueError("Local model tests must not use the production database.")
+
+    os.environ.setdefault(
+        "E5_MODEL_DIR",
+        str(_PROJECT_ROOT / "models" / "embeddings" / "multilingual-e5-small"),
+    )
+    os.environ.setdefault("LOCAL_LLM_MODEL", "qwen3:1.7b")
+    os.environ.setdefault("OLLAMA_MODELS", str(_PROJECT_ROOT / "models" / "ollama"))
     eg = EmbeddingGenerator()
     vdb = FAISSVectorStore(
-        index_path="data/faiss_index.bin",
-        meta_db_path="data/local_memory.db",
+        index_path=str(index_path),
+        meta_db_path=str(db_path),
         embedding_dim=eg.get_embedding_dimension(),
     )
     return RAGGenerator(embedding_generator=eg, vector_db=vdb, llm=LocalLLM(), max_context_chars=3000, max_chunks=5), vdb

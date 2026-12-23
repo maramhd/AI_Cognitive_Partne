@@ -30,11 +30,16 @@ def render_concept_map_panel(course_id: str, db_path: str) -> None:
             [
                 html.escape(str(c.get("lecture_label") or "")),
                 html.escape(str(c.get("concept_name") or "")),
+                html.escape(str(c.get("learning_criterion") or "")),
                 html.escape(", ".join(c.get("keywords") or [])),
             ]
             for c in concepts
         ]
-        table(["Lecture", "Concept", "Keywords"], rows, key_prefix="concept_map")
+        table(
+            ["Lecture", "Concept", "Learning criterion", "Keywords"],
+            rows,
+            key_prefix="concept_map",
+        )
         cols = st.columns([4, 1])
         target = cols[0].selectbox(
             "Concept to remove",
@@ -56,16 +61,49 @@ def render_concept_map_panel(course_id: str, db_path: str) -> None:
             variant="warning",
         )
 
-    with st.form("concept_map_add_form", clear_on_submit=True):
+    concept_ids = ["new"] + [c["concept_id"] for c in concepts]
+    selected_id = st.selectbox(
+        "Concept to add or edit",
+        options=concept_ids,
+        format_func=lambda cid: (
+            "Add a new concept"
+            if cid == "new"
+            else next(
+                f"{c['lecture_label']} / {c['concept_name']}"
+                for c in concepts if c["concept_id"] == cid
+            )
+        ),
+        key=f"concept_map_edit_select_{course_id}",
+    )
+    selected = next((c for c in concepts if c["concept_id"] == selected_id), {})
+
+    with st.form(f"concept_map_add_form_{course_id}"):
         c1, c2 = st.columns(2)
-        lecture = c1.text_input("Lecture / material label", placeholder="Lecture 3")
-        name = c2.text_input("Concept name", placeholder="Financial Planning")
+        lecture = c1.text_input(
+            "Lecture / material label",
+            value=selected.get("lecture_label", ""),
+            placeholder="Lecture 3",
+        )
+        name = c2.text_input(
+            "Concept name",
+            value=selected.get("concept_name", ""),
+            placeholder="Financial Planning",
+        )
+        criterion = st.text_area(
+            "Learning criterion or definition",
+            value=selected.get("learning_criterion", ""),
+            placeholder="What should a learner be able to explain or demonstrate?",
+            max_chars=2000,
+        )
         keywords = st.text_input(
             "Keywords (comma separated)",
+            value=", ".join(selected.get("keywords", [])),
             placeholder="budget, cash flow, forecast, break-even",
             help="Used to match this concept against the student's existing evidence.",
         )
-        submitted = st.form_submit_button("Add concept")
+        submitted = st.form_submit_button(
+            "Add concept" if selected_id == "new" else "Save concept"
+        )
 
     if submitted:
         try:
@@ -75,8 +113,10 @@ def render_concept_map_panel(course_id: str, db_path: str) -> None:
                 lecture_label=lecture,
                 concept_name=name,
                 keywords=[k for k in keywords.split(",")],
+                concept_id=None if selected_id == "new" else selected_id,
+                learning_criterion=criterion,
             )
-            toast("Concept added")
+            toast("Concept saved")
             st.rerun()
         except ValueError as exc:
             st.error(str(exc))
